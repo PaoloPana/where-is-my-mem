@@ -16,6 +16,11 @@ impl NodeId {
     fn index(self) -> usize {
         self.0 as usize
     }
+
+    #[cfg(test)]
+    pub fn for_tests(index: u32) -> Self {
+        NodeId(index)
+    }
 }
 
 /// Which size the tree is measured and sorted by.

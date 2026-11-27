@@ -17,7 +17,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 
-use super::{centered, key_hints, scroll_into_view, spinner};
+use super::{centered, key_hints, rows_below_header, scroll_into_view, spinner};
 use crate::app::DockerTab;
 use crate::docker::{Image, ImageStatus, parse_rfc3339};
 use crate::format::{human_age, human_count, human_size_decimal};
@@ -150,12 +150,15 @@ fn render_table(frame: &mut Frame, area: Rect, tab: &mut DockerTab) {
         );
 
     if count == 0 {
+        tab.rows_area = Rect::default();
         let message = Paragraph::new(Line::from("No images.").dim()).block(block);
         frame.render_widget(message, area);
         return;
     }
 
-    let height = block.inner(area).height.saturating_sub(1) as usize;
+    let rows = rows_below_header(block.inner(area));
+    tab.rows_area = rows;
+    let height = rows.height as usize;
     tab.list_height = height;
     tab.list_offset = scroll_into_view(tab.selected, tab.list_offset, height);
 

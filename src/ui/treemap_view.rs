@@ -74,9 +74,29 @@ impl PixelRect {
         self.width() == 0 || self.height() == 0
     }
 
+    fn contains(&self, x: usize, y: usize) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+
     fn on_border(&self, x: usize, y: usize) -> bool {
-        let inside = x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1;
-        inside && (x == self.x0 || x + 1 == self.x1 || y == self.y0 || y + 1 == self.y1)
+        self.contains(x, y)
+            && (x == self.x0 || x + 1 == self.x1 || y == self.y0 || y + 1 == self.y1)
+    }
+}
+
+impl TreemapCache {
+    /// Index of the entry of `dir` drawn in terminal cell (`col`, `row`) of
+    /// the treemap area, if this cache shows `dir` in `mode`.
+    pub fn entry_at(&self, dir: NodeId, mode: SizeMode, col: usize, row: usize) -> Option<usize> {
+        if self.key.dir != dir || self.key.mode != mode {
+            return None;
+        }
+        // A cell shows two pixels; either one counts.
+        [row * 2, row * 2 + 1].into_iter().find_map(|y| {
+            self.entry_rects
+                .iter()
+                .position(|rect| rect.contains(col, y))
+        })
     }
 }
 
@@ -246,6 +266,54 @@ mod tests {
                 x1: 10,
                 y1: 10
             }
+        );
+    }
+
+    #[test]
+    fn entries_under_a_cell() {
+        let dir = NodeId::for_tests(0);
+        let cache = TreemapCache {
+            key: CacheKey {
+                dir,
+                mode: SizeMode::Disk,
+                width: 10,
+                height: 2,
+            },
+            canvas: Canvas::new(10, 4),
+            entry_rects: vec![
+                PixelRect {
+                    x0: 0,
+                    y0: 0,
+                    x1: 6,
+                    y1: 4,
+                },
+                PixelRect {
+                    x0: 6,
+                    y0: 0,
+                    x1: 10,
+                    y1: 3,
+                },
+                PixelRect {
+                    x0: 6,
+                    y0: 3,
+                    x1: 10,
+                    y1: 4,
+                },
+            ],
+        };
+        assert_eq!(cache.entry_at(dir, SizeMode::Disk, 2, 1), Some(0));
+        assert_eq!(cache.entry_at(dir, SizeMode::Disk, 7, 0), Some(1));
+        // Cell row 1 holds pixel rows 2 and 3: the top one belongs to entry 1.
+        assert_eq!(cache.entry_at(dir, SizeMode::Disk, 7, 1), Some(1));
+        assert_eq!(cache.entry_at(dir, SizeMode::Disk, 10, 0), None, "outside");
+        assert_eq!(
+            cache.entry_at(dir, SizeMode::Apparent, 2, 1),
+            None,
+            "stale mode"
+        );
+        assert_eq!(
+            cache.entry_at(NodeId::for_tests(1), SizeMode::Disk, 2, 1),
+            None
         );
     }
 

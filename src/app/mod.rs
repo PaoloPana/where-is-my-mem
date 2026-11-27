@@ -2,6 +2,7 @@
 
 mod disk;
 mod docker;
+mod mouse;
 
 pub use disk::{Browser, Overlay, Status};
 pub use docker::DockerTab;
@@ -16,7 +17,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 
 use crate::docker as docker_cli;
 use crate::extensions::ExtensionTable;
@@ -33,6 +38,8 @@ pub struct App {
     pub phase: Phase,
     /// The Docker tab, present only when the `docker` CLI is installed.
     pub docker: Option<DockerTab>,
+    /// Where each tab's name was last drawn; kept up to date by the renderer.
+    pub tab_hitboxes: Vec<(Rect, Tab)>,
     should_quit: bool,
 }
 
@@ -99,6 +106,7 @@ impl App {
         Ok(App {
             tab: Tab::Disk,
             docker: docker_cli::is_installed().then(DockerTab::default),
+            tab_hitboxes: Vec::new(),
             phase: Phase::Scanning(ScanJob {
                 root,
                 progress,
@@ -165,32 +173,35 @@ impl App {
             Err(TryRecvError::Empty) => return Ok(()),
             Err(TryRecvError::Disconnected) => return Err(anyhow!("the scan thread crashed")),
         };
-        let browser = Browser {
-            current: outcome.tree.root(),
-            tree: outcome.tree,
-            extensions: outcome.extensions,
-            mode: job.mode,
-            selected: 0,
-            list_offset: 0,
-            list_height: 1,
-            scan_time: job.started.elapsed(),
-            scan_errors: job.progress.errors.load(Ordering::Relaxed),
-            treemap: None,
-            overlay: None,
-            status: None,
-        };
+        let browser = Browser::new(
+            outcome.tree,
+            outcome.extensions,
+            job.mode,
+            job.started.elapsed(),
+            job.progress.errors.load(Ordering::Relaxed),
+        );
         self.phase = Phase::Browsing(Box::new(browser));
         Ok(())
     }
 
     fn handle_event(&mut self, event: Event) {
-        let Event::Key(key) = event else {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
             // Resizes simply trigger a redraw on the next loop iteration.
-            return;
-        };
-        if key.kind != KeyEventKind::Press {
-            return;
+            _ => {}
         }
+    }
+
+    /// Whether the disk tab shows a dialog, which then takes all the input.
+    fn dialog_open(&self) -> bool {
+        matches!(
+            (self.tab, &self.phase),
+            (Tab::Disk, Phase::Browsing(browser)) if browser.overlay.is_some()
+        )
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
         let ctrl_c =
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl_c {
@@ -198,10 +209,10 @@ impl App {
             return;
         }
         // An open dialog takes every key, including `q`, Esc and Tab.
-        if let (Tab::Disk, Phase::Browsing(browser)) = (self.tab, &mut self.phase)
-            && browser.overlay.is_some()
-        {
-            browser.handle_overlay_key(key);
+        if self.dialog_open() {
+            if let Phase::Browsing(browser) = &mut self.phase {
+                browser.handle_overlay_key(key);
+            }
             return;
         }
         match key.code {
@@ -217,6 +228,29 @@ impl App {
                 (Tab::Docker, _, Some(docker)) => docker.handle_key(key),
                 _ => {}
             },
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        // Dialogs answer only to the keyboard: a stray click must not confirm one.
+        if self.dialog_open() {
+            return;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            let pos = Position::new(mouse.column, mouse.row);
+            if let Some(&(_, tab)) = self
+                .tab_hitboxes
+                .iter()
+                .find(|(area, _)| area.contains(pos))
+            {
+                self.switch_to(tab);
+                return;
+            }
+        }
+        match (self.tab, &mut self.phase, &mut self.docker) {
+            (Tab::Disk, Phase::Browsing(browser), _) => browser.handle_mouse(mouse),
+            (Tab::Docker, _, Some(docker)) => docker.handle_mouse(mouse),
+            _ => {}
         }
     }
 }

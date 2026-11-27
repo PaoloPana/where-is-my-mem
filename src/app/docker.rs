@@ -4,8 +4,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Instant;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 
+use super::mouse::{WHEEL_STEP, row_at};
 use crate::docker::{self, Image, Snapshot};
 
 #[derive(Default)]
@@ -21,6 +23,8 @@ pub struct DockerTab {
     pub list_offset: usize,
     /// Number of visible rows in the table, as of the last render.
     pub list_height: usize,
+    /// Where the table rows were last drawn; kept up to date by the renderer.
+    pub rows_area: Rect,
 }
 
 /// `docker` commands running on a background thread: with many images and
@@ -104,6 +108,25 @@ impl DockerTab {
             KeyCode::Home | KeyCode::Char('g') => self.select(0),
             KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX),
             KeyCode::Char('r') => self.refresh(),
+            _ => {}
+        }
+    }
+
+    /// Wheel scrolls the table, a click selects an image.
+    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let pos = Position::new(mouse.column, mouse.row);
+        if !self.rows_area.contains(pos) {
+            return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => self.select(self.selected.saturating_add(WHEEL_STEP)),
+            MouseEventKind::ScrollUp => self.select(self.selected.saturating_sub(WHEEL_STEP)),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let len = self.images().len();
+                if let Some(index) = row_at(self.rows_area, self.list_offset, len, pos) {
+                    self.selected = index;
+                }
+            }
             _ => {}
         }
     }

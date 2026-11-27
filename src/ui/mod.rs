@@ -16,6 +16,7 @@
 mod docker_view;
 pub mod treemap_view;
 
+use std::path::MAIN_SEPARATOR;
 use std::sync::atomic::Ordering;
 
 use ratatui::Frame;
@@ -28,16 +29,23 @@ use crate::app::{App, Browser, Overlay, Phase, ScanJob, Status, Tab};
 use crate::extensions::OTHER_COLOR;
 use crate::format::{human_count, human_size, percent};
 use crate::scan::EntryKind;
+use crate::tree::NodeId;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 pub fn render(frame: &mut Frame, app: &mut App) {
     let [top, body] =
         Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
-    let tabs = tab_bar(app);
+    let (tabs, span_tabs) = tab_bar(app);
     let [tabs_area, header] =
         Layout::horizontal([Constraint::Length(tabs.width() as u16), Constraint::Fill(1)])
             .areas(top);
+    let widths: Vec<usize> = tabs.spans.iter().map(Span::width).collect();
+    app.tab_hitboxes = layout_hitboxes(tabs_area, &widths)
+        .into_iter()
+        .zip(span_tabs)
+        .filter_map(|(area, tab)| Some((area, tab?)))
+        .collect();
     frame.render_widget(tabs, tabs_area);
 
     let has_tabs = app.docker.is_some();
@@ -48,21 +56,26 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
-/// App name, then the tabs if there is more than one.
-fn tab_bar(app: &App) -> Line<'static> {
+/// App name, then the tabs if there is more than one. Also returns, for
+/// each span, the tab it switches to when clicked.
+fn tab_bar(app: &App) -> (Line<'static>, Vec<Option<Tab>>) {
     let mut spans = vec![Span::raw(" where-is-my-mem ").reversed().bold()];
+    let mut targets = vec![None];
     if app.docker.is_some() {
         spans.push(Span::raw(" "));
+        targets.push(None);
         for (tab, label) in [(Tab::Disk, " 1 Disk "), (Tab::Docker, " 2 Docker ")] {
             spans.push(if tab == app.tab {
                 Span::styled(label, Style::new().fg(Color::Black).bg(Color::Cyan).bold())
             } else {
                 Span::raw(label).dim()
             });
+            targets.push(Some(tab));
         }
     }
     spans.push(Span::raw(" "));
-    Line::from(spans)
+    targets.push(None);
+    (Line::from(spans), targets)
 }
 
 fn spinner(elapsed: std::time::Duration) -> char {
@@ -126,19 +139,65 @@ fn render_browser(
     render_overlay(frame, browser);
 }
 
-fn render_header(frame: &mut Frame, area: Rect, browser: &Browser) {
+/// The current path, one clickable span per folder, then the totals.
+fn render_header(frame: &mut Frame, area: Rect, browser: &mut Browser) {
+    let crumbs = path_crumbs(browser);
+    let last = crumbs.len().saturating_sub(1);
+    let mut spans: Vec<Span> = crumbs
+        .iter()
+        .enumerate()
+        .map(|(i, (label, _))| {
+            let span = Span::raw(label.clone());
+            if i == last { span.bold() } else { span }
+        })
+        .collect();
+    let widths: Vec<usize> = spans.iter().map(Span::width).collect();
+    browser.hitboxes.path = layout_hitboxes(area, &widths)
+        .into_iter()
+        .zip(crumbs.iter().map(|&(_, id)| id))
+        .collect();
+
     let node = browser.tree.node(browser.current);
-    let line = Line::from(vec![
-        Span::raw(format!("{} ", browser.tree.path(browser.current).display())).bold(),
+    spans.push(
         Span::raw(format!(
-            "· {} · {} files · {}",
+            " · {} · {} files · {}",
             human_size(node.size(browser.mode)),
             human_count(node.files),
             browser.mode.label(),
         ))
         .dim(),
-    ]);
-    frame.render_widget(line, area);
+    );
+    frame.render_widget(Line::from(spans), area);
+}
+
+/// The folders from the scanned root down to the current one, each with the
+/// text that shows it in the path: the root's full path, then `/name`.
+fn path_crumbs(browser: &Browser) -> Vec<(String, NodeId)> {
+    let mut chain = vec![browser.current];
+    let mut node = browser.current;
+    while let Some(parent) = browser.tree.node(node).parent {
+        chain.push(parent);
+        node = parent;
+    }
+    chain.reverse();
+
+    let mut crumbs: Vec<(String, NodeId)> = Vec::with_capacity(chain.len());
+    for id in chain {
+        let label = match crumbs.last() {
+            None => browser.tree.path(id).display().to_string(),
+            Some((previous, _)) => {
+                let name = browser.tree.node(id).name.to_string_lossy();
+                // A root such as `/` already ends with the separator.
+                if previous.ends_with(MAIN_SEPARATOR) {
+                    name.into_owned()
+                } else {
+                    format!("{MAIN_SEPARATOR}{name}")
+                }
+            }
+        };
+        crumbs.push((label, id));
+    }
+    crumbs
 }
 
 fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
@@ -149,7 +208,9 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     );
 
     // Only build rows for the visible window: directories can hold millions of entries.
-    let height = block.inner(area).height.saturating_sub(1) as usize;
+    let rows = rows_below_header(block.inner(area));
+    browser.hitboxes.rows = rows;
+    let height = rows.height as usize;
     browser.list_height = height;
     browser.list_offset = scroll_into_view(browser.selected, browser.list_offset, height);
     let visible = browser
@@ -270,6 +331,7 @@ fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     };
     let block = Block::new().borders(Borders::TOP).title(title);
     let inner = block.inner(area);
+    browser.hitboxes.treemap = inner;
     frame.render_widget(block, area);
     treemap_view::render(frame.buffer_mut(), inner, browser);
 }
@@ -388,6 +450,30 @@ fn key_hints(keys: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The rows of a table drawn in `inner`, below its one-line column headers.
+fn rows_below_header(inner: Rect) -> Rect {
+    Rect {
+        y: inner.y.saturating_add(1),
+        height: inner.height.saturating_sub(1),
+        ..inner
+    }
+}
+
+/// Lays out spans of the given `widths` left to right from `area`'s left
+/// edge, and returns the cells each one covers, clipped to `area`.
+fn layout_hitboxes(area: Rect, widths: &[usize]) -> Vec<Rect> {
+    let mut x = area.x;
+    widths
+        .iter()
+        .map(|&width| {
+            let start = x.min(area.right());
+            x = x.saturating_add(u16::try_from(width).unwrap_or(u16::MAX));
+            let end = x.min(area.right());
+            Rect::new(start, area.y, end - start, area.height.min(1))
+        })
+        .collect()
+}
+
 /// New offset of a scrolling list so that row `selected` is visible in a
 /// window of `height` rows that currently starts at `offset`.
 fn scroll_into_view(selected: usize, offset: usize, height: usize) -> usize {
@@ -438,7 +524,9 @@ fn bar(fraction: f64, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bar, centered, scroll_into_view, truncate_left};
+    use super::{
+        bar, centered, layout_hitboxes, rows_below_header, scroll_into_view, truncate_left,
+    };
     use ratatui::layout::Rect;
 
     #[test]
@@ -471,6 +559,29 @@ mod tests {
         assert_eq!(scroll_into_view(3, 5, 10), 3);
         assert_eq!(scroll_into_view(50, 5, 10), 41);
         assert_eq!(scroll_into_view(7, 5, 0), 5);
+    }
+
+    #[test]
+    fn hitboxes_follow_span_widths_and_clip() {
+        let area = Rect::new(5, 0, 10, 1);
+        assert_eq!(
+            layout_hitboxes(area, &[3, 4, 6, 2]),
+            [
+                Rect::new(5, 0, 3, 1),
+                Rect::new(8, 0, 4, 1),
+                Rect::new(12, 0, 3, 1),
+                Rect::new(15, 0, 0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn table_rows_skip_the_header() {
+        assert_eq!(
+            rows_below_header(Rect::new(1, 1, 20, 10)),
+            Rect::new(1, 2, 20, 9)
+        );
+        assert_eq!(rows_below_header(Rect::new(1, 1, 20, 0)).height, 0);
     }
 
     #[test]

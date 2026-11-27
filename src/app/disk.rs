@@ -6,8 +6,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
 
+use super::mouse::{ClickTracker, WHEEL_STEP, row_at};
 use crate::extensions::ExtensionTable;
 use crate::format::human_size;
 use crate::tree::{NodeId, SizeMode, Tree};
@@ -33,6 +35,18 @@ pub struct Browser {
     pub overlay: Option<Overlay>,
     /// Outcome of the last action, shown in the footer until the next key.
     pub status: Option<Status>,
+    /// Where clickable elements were last drawn; kept up to date by the renderer.
+    pub hitboxes: DiskHitboxes,
+    clicks: ClickTracker<NodeId>,
+}
+
+#[derive(Debug, Default)]
+pub struct DiskHitboxes {
+    /// The list rows, below the column headers.
+    pub rows: Rect,
+    pub treemap: Rect,
+    /// Each folder of the path in the header.
+    pub path: Vec<(Rect, NodeId)>,
 }
 
 pub enum Overlay {
@@ -57,6 +71,31 @@ pub enum Status {
 }
 
 impl Browser {
+    pub(super) fn new(
+        tree: Tree,
+        extensions: ExtensionTable,
+        mode: SizeMode,
+        scan_time: Duration,
+        scan_errors: u64,
+    ) -> Self {
+        Browser {
+            current: tree.root(),
+            tree,
+            extensions,
+            mode,
+            selected: 0,
+            list_offset: 0,
+            list_height: 1,
+            scan_time,
+            scan_errors,
+            treemap: None,
+            overlay: None,
+            status: None,
+            hitboxes: DiskHitboxes::default(),
+            clicks: ClickTracker::default(),
+        }
+    }
+
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
         self.status = None;
         let page = self.list_height.max(1);
@@ -89,6 +128,62 @@ impl Browser {
         }
     }
 
+    /// Wheel scrolls, a click selects, a double click opens a folder, a
+    /// right click goes up, and a click on the path goes to that folder.
+    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let pos = Position::new(mouse.column, mouse.row);
+        let over_contents = self.hitboxes.rows.contains(pos) || self.hitboxes.treemap.contains(pos);
+        match mouse.kind {
+            MouseEventKind::ScrollDown if over_contents => {
+                self.select(self.selected.saturating_add(WHEEL_STEP));
+            }
+            MouseEventKind::ScrollUp if over_contents => {
+                self.select(self.selected.saturating_sub(WHEEL_STEP));
+            }
+            MouseEventKind::Down(MouseButton::Left) => self.click(pos),
+            MouseEventKind::Down(MouseButton::Right) if over_contents => self.go_up(),
+            _ => return,
+        }
+        self.status = None;
+    }
+
+    fn click(&mut self, pos: Position) {
+        if let Some(&(_, folder)) = self
+            .hitboxes
+            .path
+            .iter()
+            .find(|(area, _)| area.contains(pos))
+        {
+            self.go_to_ancestor(folder);
+            return;
+        }
+        let len = self.entries().len();
+        let Some(index) = row_at(self.hitboxes.rows, self.list_offset, len, pos)
+            .or_else(|| self.treemap_entry_at(pos))
+        else {
+            return;
+        };
+        self.selected = index;
+        if self.clicks.click(self.entries()[index]) {
+            self.enter_selected();
+        }
+    }
+
+    /// Index of the entry whose rectangle in the treemap covers `pos`.
+    fn treemap_entry_at(&self, pos: Position) -> Option<usize> {
+        let area = self.hitboxes.treemap;
+        if !area.contains(pos) {
+            return None;
+        }
+        let cache = self.treemap.as_ref()?;
+        cache.entry_at(
+            self.current,
+            self.mode,
+            usize::from(pos.x - area.x),
+            usize::from(pos.y - area.y),
+        )
+    }
+
     pub fn entries(&self) -> &[NodeId] {
         self.tree.children(self.current)
     }
@@ -111,13 +206,25 @@ impl Browser {
 
     fn go_up(&mut self) {
         if let Some(parent) = self.tree.node(self.current).parent {
-            let came_from = self.current;
-            self.current = parent;
-            self.selected = self
-                .entries()
-                .iter()
-                .position(|&id| id == came_from)
-                .unwrap_or(0);
+            self.go_to_ancestor(parent);
+        }
+    }
+
+    /// Shows `ancestor`, a folder above the current one, with the entry that
+    /// leads back to where we were selected. Does nothing for other nodes.
+    fn go_to_ancestor(&mut self, ancestor: NodeId) {
+        let mut came_from = self.current;
+        while let Some(parent) = self.tree.node(came_from).parent {
+            if parent == ancestor {
+                self.current = ancestor;
+                self.selected = self
+                    .entries()
+                    .iter()
+                    .position(|&id| id == came_from)
+                    .unwrap_or(0);
+                return;
+            }
+            came_from = parent;
         }
     }
 

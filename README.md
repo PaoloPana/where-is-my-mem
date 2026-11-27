@@ -74,6 +74,7 @@ Options:
       --cross-mounts  Also descend into directories mounted from other filesystems
       --apparent      Measure apparent file sizes instead of disk usage (toggle with `a`)
       --threads <N>   Number of scanner threads [default: number of CPUs]
+      --no-mouse      Leave the mouse to the terminal, e.g. to select text, instead of using it to navigate
   -h, --help          Print help
   -V, --version       Print version
 ```
@@ -92,6 +93,20 @@ Options:
 | `d` / `Delete`         | Move the selection to the trash (asks for confirmation) |
 | **Docker tab**         |                                                         |
 | `r`                    | Read the images from Docker again                       |
+
+| Mouse                          | Action                                         |
+|--------------------------------|------------------------------------------------|
+| Click a tab                    | Switch to it                                   |
+| Click a row                    | Select it                                      |
+| Wheel over a list or treemap   | Move the selection                             |
+| **Disk tab**                   |                                                |
+| Double click a folder          | Open it (in the list or in the treemap)        |
+| Click in the treemap           | Select the entry under the pointer             |
+| Right click in list or treemap | Go to the parent folder                        |
+| Click a folder in the path     | Go to that folder (path at the top of the screen) |
+
+While the app uses the mouse, most terminals still select text with `Shift` held down
+(`Option` in iTerm2). Start with `--no-mouse` to leave the mouse to the terminal entirely. Dialogs only answer to the keyboard, so a stray click never confirms one.
 
 The treemap uses 24-bit colours; most modern terminals support them.
 
@@ -130,7 +145,8 @@ src/
 ├── app/
 │   ├── mod.rs           app state, tabs, event loop, disk scan in the background
 │   ├── disk.rs          disk tab: navigation, size modes, move to trash
-│   └── docker.rs        Docker tab: background loading, selection
+│   ├── docker.rs        Docker tab: background loading, selection
+│   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → recursive ScanNode tree
 ├── tree.rs              arena tree (Vec<Node> + NodeId), sorting, paths
 ├── extensions.rs        per-extension stats and colour assignment
@@ -158,6 +174,9 @@ src/
   across filesystems it becomes a copy. Afterwards the entry is removed from the tree and
   its size is subtracted from every parent folder and from the extension statistics,
   without rescanning. Disk space is actually freed only when the trash is emptied.
+- **Mouse**: each render records where it drew the list rows, the treemap, the folders of
+  the path and the tabs; clicks are matched against those areas. In the treemap, the
+  cached layout tells which entry covers the clicked cell.
 - **Docker** is read through the `docker` CLI rather than the Engine API, so contexts,
   rootless mode, Docker Desktop and remote hosts work as they do in the terminal.
   `docker image ls` only prints rounded sizes, so images are listed by ID and read with
@@ -185,6 +204,6 @@ cargo clippy --all-targets
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder
 - [ ] Highlight in the treemap all files of the selected extension
-- [ ] Mouse support: click on the treemap to select
+- [x] Mouse support: click, double click, wheel, path and tabs
 - [ ] Group versioned names (`libfoo.so.1.2`) under their real extension
 - [ ] Lower memory per node for very large disks

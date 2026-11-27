@@ -9,10 +9,13 @@ mod tree;
 mod treemap;
 mod ui;
 
+use std::io;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
+use ratatui::crossterm::execute;
 
 use crate::app::App;
 use crate::scan::ScanOptions;
@@ -39,6 +42,29 @@ struct Cli {
     /// Number of scanner threads [default: number of CPUs]
     #[arg(long, value_name = "N")]
     threads: Option<usize>,
+
+    /// Leave the mouse to the terminal, e.g. to select text, instead of
+    /// using it to navigate
+    #[arg(long)]
+    no_mouse: bool,
+}
+
+/// Mouse reporting stays on in the terminal until it is turned off, even
+/// after the program exits, so it is tied to a guard. The guard is also
+/// dropped while unwinding from a panic.
+struct MouseCapture;
+
+impl MouseCapture {
+    fn enable() -> io::Result<Self> {
+        execute!(io::stdout(), EnableMouseCapture)?;
+        Ok(MouseCapture)
+    }
+}
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableMouseCapture);
+    }
 }
 
 fn main() -> Result<()> {
@@ -61,5 +87,8 @@ fn main() -> Result<()> {
         cross_mounts: cli.cross_mounts,
     };
     let app = App::start(root, opts, mode, cli.threads)?;
-    ratatui::run(|terminal| app.run(terminal))
+    ratatui::run(|terminal| {
+        let _mouse = (!cli.no_mouse).then(MouseCapture::enable).transpose()?;
+        app.run(terminal)
+    })
 }
