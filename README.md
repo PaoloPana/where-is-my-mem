@@ -40,6 +40,24 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 The result is in `target/x86_64-unknown-linux-musl/release/`.
 
+### Raspberry Pi (and other 64-bit ARM Linux)
+
+A Raspberry Pi 4 or 5 runs a 64-bit ARM kernel: check with `uname -m`, which prints
+`aarch64`. The project can be cross-compiled for it from any computer with Rust, without
+a C cross toolchain: `.cargo/config.toml` links the static musl target with `rust-lld`,
+which ships with Rust.
+
+```bash
+rustup target add aarch64-unknown-linux-musl
+```
+
+```bash
+cargo build --release --target aarch64-unknown-linux-musl
+```
+
+Copy `target/aarch64-unknown-linux-musl/release/where-is-my-mem` to the Pi and run it.
+Alternatively, build directly on the Pi with the commands of the previous section.
+
 ## Usage
 
 ```bash
