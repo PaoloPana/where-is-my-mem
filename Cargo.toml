@@ -10,6 +10,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ratatui = "0.30.2"
 rayon = "1.12.0"
+trash = "5.4.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"

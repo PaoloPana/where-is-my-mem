@@ -108,6 +108,7 @@ impl Tree {
         NodeId(0)
     }
 
+    /// Number of entries the scan found, including detached ones.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -120,21 +121,60 @@ impl Tree {
         &self.node(id).children
     }
 
-    pub fn nodes(&self) -> impl Iterator<Item = &Node> {
-        self.nodes.iter()
+    /// `id` and every node below it, depth first.
+    pub fn descendants(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let mut stack = vec![id];
+        std::iter::from_fn(move || {
+            let next = stack.pop()?;
+            stack.extend_from_slice(self.children(next));
+            Some(next)
+        })
     }
 
     /// Re-sorts every directory's children by `mode`, largest first, ties by name.
     pub fn sort(&mut self, mode: SizeMode) {
         for i in 0..self.nodes.len() {
-            let mut children = std::mem::take(&mut self.nodes[i].children);
-            children.sort_by(|&a, &b| {
-                let (a, b) = (self.node(a), self.node(b));
-                b.size(mode)
-                    .cmp(&a.size(mode))
-                    .then_with(|| a.name.cmp(&b.name))
-            });
-            self.nodes[i].children = children;
+            self.sort_children(NodeId(i as u32), mode);
+        }
+    }
+
+    fn sort_children(&mut self, id: NodeId, mode: SizeMode) {
+        let mut children = std::mem::take(&mut self.nodes[id.index()].children);
+        children.sort_by(|&a, &b| {
+            let (a, b) = (self.node(a), self.node(b));
+            b.size(mode)
+                .cmp(&a.size(mode))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        self.nodes[id.index()].children = children;
+    }
+
+    /// Removes `id` and its subtree from the tree, e.g. after it was moved to
+    /// the trash: its sizes are subtracted from every ancestor and the
+    /// ancestors are re-sorted among their siblings.
+    ///
+    /// The nodes stay in the arena but are no longer reachable from the
+    /// root. The root itself cannot be detached.
+    pub fn detach(&mut self, id: NodeId, mode: SizeMode) {
+        let Some(parent) = self.node(id).parent else {
+            return;
+        };
+        let (apparent, disk, files) = {
+            let node = self.node(id);
+            (node.apparent, node.disk, node.files)
+        };
+        self.nodes[parent.index()].children.retain(|&c| c != id);
+
+        let mut ancestor = Some(parent);
+        while let Some(current) = ancestor {
+            let node = &mut self.nodes[current.index()];
+            node.apparent = node.apparent.saturating_sub(apparent);
+            node.disk = node.disk.saturating_sub(disk);
+            node.files = node.files.saturating_sub(files);
+            ancestor = node.parent;
+            if let Some(grandparent) = ancestor {
+                self.sort_children(grandparent, mode);
+            }
         }
     }
 
@@ -237,5 +277,61 @@ mod tests {
         assert_eq!(tree.node(photos).parent, Some(tree.root()));
         assert_eq!(tree.path(b), PathBuf::from("/data/photos/b.jpg"));
         assert_eq!(tree.path(tree.root()), PathBuf::from("/data"));
+    }
+
+    #[test]
+    fn descendants_cover_the_subtree() {
+        let tree = sample();
+        assert_eq!(tree.descendants(tree.root()).count(), 7);
+        let photos = tree.children(tree.root())[1];
+        let mut below: Vec<_> = tree
+            .descendants(photos)
+            .map(|id| tree.node(id).name.to_string_lossy().into_owned())
+            .collect();
+        below.sort();
+        assert_eq!(below, ["a.jpg", "b.jpg", "photos"]);
+    }
+
+    #[test]
+    fn detach_updates_ancestors_and_order() {
+        let scan = dir(
+            "/data",
+            vec![
+                dir(
+                    "videos",
+                    vec![
+                        file("big.mp4", 9000, 9000),
+                        dir("clips", vec![file("c.mp4", 500, 500)]),
+                    ],
+                ),
+                dir("docs", vec![file("a.pdf", 3000, 3000)]),
+            ],
+        );
+        let mut tree = Tree::from_scan(scan, PathBuf::from("/data"), SizeMode::Disk);
+        let root = tree.root();
+        let videos = tree.children(root)[0];
+        let big = tree.children(videos)[0];
+        assert_eq!(names(&tree, root), ["videos", "docs"]);
+
+        tree.detach(big, SizeMode::Disk);
+
+        assert_eq!(names(&tree, videos), ["clips"]);
+        assert_eq!(tree.node(videos).disk, 500);
+        assert_eq!(tree.node(videos).files, 1);
+        assert_eq!(tree.node(root).disk, 3500);
+        assert_eq!(tree.node(root).apparent, 3500);
+        assert_eq!(tree.node(root).files, 2);
+        // "videos" shrank below "docs", so the root's children were re-sorted.
+        assert_eq!(names(&tree, root), ["docs", "videos"]);
+        assert_eq!(tree.descendants(root).count(), 6);
+    }
+
+    #[test]
+    fn root_cannot_be_detached() {
+        let mut tree = sample();
+        let before = tree.node(tree.root()).disk;
+        tree.detach(tree.root(), SizeMode::Disk);
+        assert_eq!(tree.node(tree.root()).disk, before);
+        assert_eq!(tree.children(tree.root()).len(), 4);
     }
 }

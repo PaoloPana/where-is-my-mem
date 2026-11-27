@@ -36,6 +36,7 @@ Options:
 | `Enter` `→` / `l`  | Open the selected folder               |
 | `Backspace` `←` / `h` | Go to the parent folder             |
 | `a`                | Toggle disk usage / apparent size      |
+| `d` / `Delete`     | Move the selection to the trash (asks for confirmation) |
 | `q` `Esc` `Ctrl-C` | Quit                                   |
 
 The treemap uses 24-bit colours; most modern terminals support them.
@@ -65,6 +66,12 @@ src/
 - **Treemap**: the squarified algorithm lays out rectangles; each terminal cell shows two
   vertical pixels with `▀`, files get a cushion-like shading so neighbours stay distinct.
   The painted map is cached and rebuilt only when folder, size mode or window size change.
+- **Move to trash** uses the system trash (freedesktop trash on Linux, Recycle Bin on
+  Windows, Trash on macOS) through the [`trash`](https://crates.io/crates/trash) crate.
+  Only `y` confirms; any other key cancels. The move runs on a background thread because
+  across filesystems it becomes a copy. Afterwards the entry is removed from the tree and
+  its size is subtracted from every parent folder and from the extension statistics,
+  without rescanning. Disk space is actually freed only when the trash is emptied.
 
 ## Development
 
@@ -78,7 +85,8 @@ cargo clippy --all-targets
 
 ## Roadmap
 
-- [ ] Actions on the selection: move to trash, open in file manager, copy path
+- [x] Move the selection to the trash, with confirmation
+- [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder
 - [ ] Highlight in the treemap all files of the selected extension

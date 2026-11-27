@@ -10,7 +10,7 @@ use std::path::Path;
 use ratatui::style::Color;
 
 use crate::scan::EntryKind;
-use crate::tree::{SizeMode, Tree};
+use crate::tree::{NodeId, SizeMode, Tree};
 
 /// Distinct colours handed out to the largest extensions, in order.
 const PALETTE: [Color; 12] = [
@@ -68,7 +68,11 @@ pub struct ExtensionTable {
 impl ExtensionTable {
     pub fn build(tree: &Tree, mode: SizeMode) -> Self {
         let mut by_ext: HashMap<String, ExtStat> = HashMap::new();
-        for node in tree.nodes().filter(|n| n.kind != EntryKind::Dir) {
+        let files = tree
+            .descendants(tree.root())
+            .map(|id| tree.node(id))
+            .filter(|n| n.kind != EntryKind::Dir);
+        for node in files {
             let ext = extension_of(&node.name);
             let stat = by_ext.entry(ext.clone()).or_insert_with(|| ExtStat {
                 ext,
@@ -86,6 +90,27 @@ impl ExtensionTable {
         };
         table.sort(mode);
         table
+    }
+
+    /// Subtracts the files below `id` from the statistics, e.g. before the
+    /// subtree is detached from the tree. Extensions left without files
+    /// disappear; the rest is re-sorted, so colours may shift.
+    pub fn remove_subtree(&mut self, tree: &Tree, id: NodeId, mode: SizeMode) {
+        let files = tree
+            .descendants(id)
+            .map(|id| tree.node(id))
+            .filter(|n| n.kind != EntryKind::Dir);
+        for node in files {
+            let Some(&index) = self.rank.get(&extension_of(&node.name)) else {
+                continue;
+            };
+            let stat = &mut self.stats[index];
+            stat.files = stat.files.saturating_sub(1);
+            stat.apparent = stat.apparent.saturating_sub(node.apparent);
+            stat.disk = stat.disk.saturating_sub(node.disk);
+        }
+        self.stats.retain(|stat| stat.files > 0);
+        self.sort(mode);
     }
 
     pub fn sort(&mut self, mode: SizeMode) {
@@ -179,5 +204,49 @@ mod tests {
         assert_eq!(exts, [("mp4", 2, 1000), ("txt", 1, 50), ("(none)", 1, 20)]);
         assert_eq!(table.color_for(OsStr::new("x.mp4")), PALETTE[0]);
         assert_eq!(table.color_for(OsStr::new("unknown.zzz")), OTHER_COLOR);
+    }
+
+    #[test]
+    fn removing_a_subtree_updates_stats() {
+        let photos = ScanNode {
+            name: "photos".into(),
+            kind: EntryKind::Dir,
+            apparent: 800,
+            disk: 800,
+            files: 2,
+            children: vec![file("a.jpg", 500), file("b.txt", 300)],
+        };
+        let root = ScanNode {
+            name: "/x".into(),
+            kind: EntryKind::Dir,
+            apparent: 1200,
+            disk: 1200,
+            files: 4,
+            children: vec![photos, file("c.txt", 350), file("d.jpg", 50)],
+        };
+        let tree = Tree::from_scan(root, PathBuf::from("/x"), SizeMode::Disk);
+        let mut table = ExtensionTable::build(&tree, SizeMode::Disk);
+        let labels = |t: &ExtensionTable| -> Vec<(String, u64, u64)> {
+            t.stats()
+                .iter()
+                .map(|s| (s.label().to_owned(), s.files, s.disk))
+                .collect()
+        };
+        assert_eq!(
+            labels(&table),
+            [("txt".into(), 2, 650), ("jpg".into(), 2, 550)]
+        );
+
+        let photos = tree.children(tree.root())[0];
+        table.remove_subtree(&tree, photos, SizeMode::Disk);
+        assert_eq!(
+            labels(&table),
+            [("txt".into(), 1, 350), ("jpg".into(), 1, 50)]
+        );
+
+        let d = *tree.children(tree.root()).last().unwrap();
+        table.remove_subtree(&tree, d, SizeMode::Disk);
+        assert_eq!(labels(&table), [("txt".into(), 1, 350)]);
+        assert_eq!(table.color_for(OsStr::new("x.jpg")), OTHER_COLOR);
     }
 }

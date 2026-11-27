@@ -5,8 +5,10 @@
 //! │ directory list               │ extensions                    │
 //! ├──────────────────────────────┴───────────────────────────────┤
 //! │ treemap                                                      │
-//! └ footer: key bindings, scan summary ──────────────────────────┘
+//! └ footer: key bindings or status, scan summary ────────────────┘
 //! ```
+//!
+//! Dialogs (such as the move-to-trash confirmation) are drawn on top.
 
 pub mod treemap_view;
 
@@ -14,11 +16,11 @@ use std::sync::atomic::Ordering;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState};
 
-use crate::app::{App, Browser, Phase, ScanJob};
+use crate::app::{App, Browser, Overlay, Phase, ScanJob, Status};
 use crate::extensions::OTHER_COLOR;
 use crate::format::{human_count, human_size, percent};
 use crate::scan::EntryKind;
@@ -32,9 +34,13 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
 }
 
+fn spinner(elapsed: std::time::Duration) -> char {
+    SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()]
+}
+
 fn render_scanning(frame: &mut Frame, job: &ScanJob) {
     let elapsed = job.started.elapsed();
-    let spinner = SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()];
+    let spinner = spinner(elapsed);
     let progress = &job.progress;
     let stat = |label: &str, value: String| {
         Line::from(vec![
@@ -60,19 +66,7 @@ fn render_scanning(frame: &mut Frame, job: &ScanJob) {
         Line::from("q to quit").dim(),
     ];
 
-    let height = lines.len() as u16 + 2;
-    let [_, area, _] = Layout::vertical([
-        Constraint::Fill(1),
-        Constraint::Length(height),
-        Constraint::Fill(1),
-    ])
-    .areas(frame.area());
-    let [_, area, _] = Layout::horizontal([
-        Constraint::Fill(1),
-        Constraint::Max(72),
-        Constraint::Fill(1),
-    ])
-    .areas(area);
+    let area = centered(frame.area(), 72, lines.len() as u16 + 2);
     let block = Block::bordered().title(" where-is-my-mem ");
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -93,6 +87,7 @@ fn render_browser(frame: &mut Frame, browser: &mut Browser) {
     render_extensions(frame, extensions, browser);
     render_treemap(frame, map, browser);
     render_footer(frame, footer, browser);
+    render_overlay(frame, browser);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, browser: &Browser) {
@@ -253,17 +248,30 @@ fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser) {
-    let keys = [
-        ("↑↓", "move"),
-        ("⏎/→", "open"),
-        ("⌫/←", "up"),
-        ("a", "size mode"),
-        ("q", "quit"),
-    ];
-    let mut spans = Vec::new();
-    for (key, action) in keys {
-        spans.push(Span::raw(format!(" {key} ")).reversed());
-        spans.push(Span::raw(format!(" {action}  ")));
+    let left_line = match &browser.status {
+        Some(Status::Info(text)) => Line::from(format!(" ✓ {text}")).green(),
+        Some(Status::Error(text)) => Line::from(format!(" ✗ {text}")).red().bold(),
+        None => {
+            let keys = [
+                ("↑↓", "move"),
+                ("⏎/→", "open"),
+                ("⌫/←", "up"),
+                ("a", "size mode"),
+                ("d", "trash"),
+                ("q", "quit"),
+            ];
+            let mut spans = Vec::new();
+            for (key, action) in keys {
+                spans.push(key_hint(key));
+                spans.push(Span::raw(format!(" {action}  ")));
+            }
+            Line::from(spans)
+        }
+    };
+    // A status message gets the whole row; otherwise show the scan summary.
+    if browser.status.is_some() {
+        frame.render_widget(left_line, area);
+        return;
     }
     let summary = format!(
         "{} entries scanned in {:.1}s · {} errors ",
@@ -276,11 +284,96 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser) {
         Constraint::Length(summary.chars().count() as u16),
     ])
     .areas(area);
-    frame.render_widget(Line::from(spans), left);
+    frame.render_widget(left_line, left);
     frame.render_widget(
         Paragraph::new(summary).dim().alignment(Alignment::Right),
         right,
     );
+}
+
+/// Draws the open dialog, if any, centred over the screen.
+fn render_overlay(frame: &mut Frame, browser: &Browser) {
+    let Some(overlay) = &browser.overlay else {
+        return;
+    };
+    let width = frame.area().width.saturating_sub(4).min(76);
+    // Borders and padding take two columns on each side.
+    let text_width = width.saturating_sub(4) as usize;
+
+    let lines = match overlay {
+        Overlay::ConfirmTrash { id, path } => {
+            let node = browser.tree.node(*id);
+            let size = human_size(node.size(browser.mode));
+            let (what, details) = if node.is_dir() {
+                (
+                    "this folder",
+                    format!("{size} · {} files", human_count(node.files)),
+                )
+            } else {
+                ("this file", size)
+            };
+            vec![
+                Line::from(format!("Move {what} to the trash?")).bold(),
+                Line::default(),
+                Line::from(truncate_left(&path.display().to_string(), text_width)),
+                Line::from(details).dim(),
+                Line::default(),
+                Line::from("Disk space is freed when the trash is emptied.").dim(),
+                Line::default(),
+                Line::from(vec![
+                    key_hint("y"),
+                    Span::raw(" move to trash    "),
+                    key_hint("any other key"),
+                    Span::raw(" cancel"),
+                ]),
+            ]
+        }
+        Overlay::Trashing(job) => vec![
+            Line::from(format!(
+                "{} Moving to the trash…",
+                spinner(job.started.elapsed())
+            ))
+            .bold(),
+            Line::default(),
+            Line::from(truncate_left(&job.path.display().to_string(), text_width)),
+        ],
+    };
+
+    // Two rows of border and two of padding around the text.
+    let area = centered(frame.area(), width, lines.len() as u16 + 4);
+    let block = Block::bordered()
+        .title(" Move to trash ")
+        .border_style(Style::new().fg(Color::Yellow))
+        .padding(Padding::uniform(1));
+    frame.render_widget(Clear, area);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn key_hint(key: &str) -> Span<'static> {
+    Span::raw(format!(" {key} ")).reversed()
+}
+
+/// A `width` × `height` rectangle in the middle of `area`, shrunk to fit.
+fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    let (width, height) = (width.min(area.width), height.min(area.height));
+    Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    }
+}
+
+/// Shortens `text` to at most `max` characters by cutting its beginning,
+/// so the end of a long path (the file name) stays visible.
+fn truncate_left(text: &str, max: usize) -> String {
+    let len = text.chars().count();
+    if len <= max {
+        return text.to_owned();
+    }
+    let keep = max.saturating_sub(1);
+    let tail: String = text.chars().skip(len - keep).collect();
+    format!("…{tail}")
 }
 
 /// A horizontal bar `width` cells wide, filled to `fraction` with 1/8-cell precision.
@@ -298,7 +391,8 @@ fn bar(fraction: f64, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::bar;
+    use super::{bar, centered, truncate_left};
+    use ratatui::layout::Rect;
 
     #[test]
     fn bars() {
@@ -307,5 +401,25 @@ mod tests {
         assert_eq!(bar(0.5, 4), "██  ");
         assert_eq!(bar(0.5 + 1.0 / 32.0, 4), "██▏ ");
         assert_eq!(bar(2.0, 4), "████");
+    }
+
+    #[test]
+    fn left_truncation_keeps_the_end() {
+        assert_eq!(truncate_left("/a/b/file.txt", 20), "/a/b/file.txt");
+        assert_eq!(truncate_left("/very/long/path/file.txt", 10), "…/file.txt");
+        assert_eq!(
+            truncate_left("/very/long/path/file.txt", 10)
+                .chars()
+                .count(),
+            10
+        );
+        assert_eq!(truncate_left("abc", 0), "…");
+    }
+
+    #[test]
+    fn centering_fits_inside_the_area() {
+        let area = Rect::new(0, 0, 100, 40);
+        assert_eq!(centered(area, 20, 10), Rect::new(40, 15, 20, 10));
+        assert_eq!(centered(area, 200, 50), area);
     }
 }
