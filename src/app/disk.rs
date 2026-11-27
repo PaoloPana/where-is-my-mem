@@ -1,51 +1,17 @@
-//! Application state and the event loop.
+//! The disk tab once the scan is done: navigation, size modes and moving
+//! entries to the trash.
 
-use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::extensions::ExtensionTable;
 use crate::format::human_size;
-use crate::scan::{self, Progress, ScanOptions};
 use crate::tree::{NodeId, SizeMode, Tree};
-use crate::ui;
 use crate::ui::treemap_view::TreemapCache;
-
-/// Stack size for scanner threads: recursion depth follows directory depth.
-const SCAN_STACK_SIZE: usize = 64 * 1024 * 1024;
-
-pub struct App {
-    pub phase: Phase,
-    should_quit: bool,
-}
-
-pub enum Phase {
-    Scanning(ScanJob),
-    Browsing(Box<Browser>),
-}
-
-/// A scan running on a background thread.
-pub struct ScanJob {
-    pub root: PathBuf,
-    pub progress: Arc<Progress>,
-    pub started: Instant,
-    /// Size mode the tree is sorted by when the scan completes.
-    mode: SizeMode,
-    rx: Receiver<io::Result<ScanOutcome>>,
-}
-
-struct ScanOutcome {
-    tree: Tree,
-    extensions: ExtensionTable,
-}
 
 /// State of the browsing screen once the scan is done.
 pub struct Browser {
@@ -90,138 +56,8 @@ pub enum Status {
     Error(String),
 }
 
-impl App {
-    /// Starts scanning `root` in the background.
-    pub fn start(
-        root: PathBuf,
-        opts: ScanOptions,
-        mode: SizeMode,
-        threads: Option<usize>,
-    ) -> Result<Self> {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.unwrap_or(0))
-            .stack_size(SCAN_STACK_SIZE)
-            .thread_name(|i| format!("scan-{i}"))
-            .build()
-            .context("cannot start scanner threads")?;
-        let progress = Arc::new(Progress::default());
-        let (tx, rx) = mpsc::channel();
-
-        let (scan_root, scan_progress) = (root.clone(), Arc::clone(&progress));
-        thread::Builder::new()
-            .name("scan".into())
-            .stack_size(SCAN_STACK_SIZE)
-            .spawn(move || {
-                let outcome = pool.install(|| {
-                    scan::scan(&scan_root, &opts, &scan_progress).map(|node| {
-                        let tree = Tree::from_scan(node, scan_root.clone(), mode);
-                        let extensions = ExtensionTable::build(&tree, mode);
-                        ScanOutcome { tree, extensions }
-                    })
-                });
-                // The receiver is gone only if the user quit mid-scan.
-                let _ = tx.send(outcome);
-            })
-            .context("cannot start scan thread")?;
-
-        Ok(App {
-            phase: Phase::Scanning(ScanJob {
-                root,
-                progress,
-                started: Instant::now(),
-                mode,
-                rx,
-            }),
-            should_quit: false,
-        })
-    }
-
-    pub fn run(mut self, terminal: &mut DefaultTerminal) -> Result<()> {
-        while !self.should_quit {
-            self.check_scan()?;
-            if let Phase::Browsing(browser) = &mut self.phase {
-                browser.check_trash();
-            }
-            terminal.draw(|frame| ui::render(frame, &mut self))?;
-            if self.is_busy() {
-                // Wake up regularly to refresh progress and pick up results.
-                if event::poll(Duration::from_millis(100))? {
-                    self.handle_event(event::read()?);
-                }
-            } else {
-                // Nothing changes on its own: block until the next input.
-                self.handle_event(event::read()?);
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether background work is running that the screen should follow.
-    fn is_busy(&self) -> bool {
-        match &self.phase {
-            Phase::Scanning(_) => true,
-            Phase::Browsing(browser) => matches!(browser.overlay, Some(Overlay::Trashing(_))),
-        }
-    }
-
-    /// Switches to browsing once the background scan has delivered its result.
-    fn check_scan(&mut self) -> Result<()> {
-        let Phase::Scanning(job) = &self.phase else {
-            return Ok(());
-        };
-        let outcome = match job.rx.try_recv() {
-            Ok(outcome) => {
-                outcome.with_context(|| format!("cannot scan {}", job.root.display()))?
-            }
-            Err(TryRecvError::Empty) => return Ok(()),
-            Err(TryRecvError::Disconnected) => return Err(anyhow!("the scan thread crashed")),
-        };
-        let browser = Browser {
-            current: outcome.tree.root(),
-            tree: outcome.tree,
-            extensions: outcome.extensions,
-            mode: job.mode,
-            selected: 0,
-            list_offset: 0,
-            list_height: 1,
-            scan_time: job.started.elapsed(),
-            scan_errors: job.progress.errors.load(Ordering::Relaxed),
-            treemap: None,
-            overlay: None,
-            status: None,
-        };
-        self.phase = Phase::Browsing(Box::new(browser));
-        Ok(())
-    }
-
-    fn handle_event(&mut self, event: Event) {
-        let Event::Key(key) = event else {
-            // Resizes simply trigger a redraw on the next loop iteration.
-            return;
-        };
-        if key.kind != KeyEventKind::Press {
-            return;
-        }
-        let ctrl_c =
-            key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl_c {
-            self.should_quit = true;
-            return;
-        }
-        match &mut self.phase {
-            // An open dialog takes every key, including `q` and Esc.
-            Phase::Browsing(browser) if browser.overlay.is_some() => {
-                browser.handle_overlay_key(key)
-            }
-            _ if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) => self.should_quit = true,
-            Phase::Browsing(browser) => browser.handle_key(key),
-            Phase::Scanning(_) => {}
-        }
-    }
-}
-
 impl Browser {
-    fn handle_key(&mut self, key: KeyEvent) {
+    pub(super) fn handle_key(&mut self, key: KeyEvent) {
         self.status = None;
         let page = self.list_height.max(1);
         match key.code {
@@ -239,7 +75,7 @@ impl Browser {
         }
     }
 
-    fn handle_overlay_key(&mut self, key: KeyEvent) {
+    pub(super) fn handle_overlay_key(&mut self, key: KeyEvent) {
         match self.overlay.take() {
             // Only an explicit `y` confirms; any other key cancels.
             Some(Overlay::ConfirmTrash { id, path }) => {
@@ -322,7 +158,7 @@ impl Browser {
     }
 
     /// Applies the result of a finished move to the trash, if any.
-    fn check_trash(&mut self) {
+    pub(super) fn check_trash(&mut self) {
         let result = match &self.overlay {
             Some(Overlay::Trashing(job)) => match job.rx.try_recv() {
                 Ok(result) => result,

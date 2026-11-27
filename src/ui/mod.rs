@@ -1,7 +1,10 @@
 //! Screen layout and widgets.
 //!
+//! The first row holds the tabs (when Docker is available) followed by the
+//! active tab's summary. The disk tab looks like this:
+//!
 //! ```text
-//! ┌ header: current path, total size, size mode ─────────────────┐
+//! ┌ tabs │ current path, total size, size mode ──────────────────┐
 //! │ directory list               │ extensions                    │
 //! ├──────────────────────────────┴───────────────────────────────┤
 //! │ treemap                                                      │
@@ -10,6 +13,7 @@
 //!
 //! Dialogs (such as the move-to-trash confirmation) are drawn on top.
 
+mod docker_view;
 pub mod treemap_view;
 
 use std::sync::atomic::Ordering;
@@ -20,7 +24,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState};
 
-use crate::app::{App, Browser, Overlay, Phase, ScanJob, Status};
+use crate::app::{App, Browser, Overlay, Phase, ScanJob, Status, Tab};
 use crate::extensions::OTHER_COLOR;
 use crate::format::{human_count, human_size, percent};
 use crate::scan::EntryKind;
@@ -28,17 +32,44 @@ use crate::scan::EntryKind;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 pub fn render(frame: &mut Frame, app: &mut App) {
-    match &mut app.phase {
-        Phase::Scanning(job) => render_scanning(frame, job),
-        Phase::Browsing(browser) => render_browser(frame, browser),
+    let [top, body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(frame.area());
+    let tabs = tab_bar(app);
+    let [tabs_area, header] =
+        Layout::horizontal([Constraint::Length(tabs.width() as u16), Constraint::Fill(1)])
+            .areas(top);
+    frame.render_widget(tabs, tabs_area);
+
+    let has_tabs = app.docker.is_some();
+    match (app.tab, &mut app.phase, &mut app.docker) {
+        (Tab::Docker, _, Some(docker)) => docker_view::render(frame, header, body, docker),
+        (_, Phase::Scanning(job), _) => render_scanning(frame, body, job),
+        (_, Phase::Browsing(browser), _) => render_browser(frame, header, body, browser, has_tabs),
     }
+}
+
+/// App name, then the tabs if there is more than one.
+fn tab_bar(app: &App) -> Line<'static> {
+    let mut spans = vec![Span::raw(" where-is-my-mem ").reversed().bold()];
+    if app.docker.is_some() {
+        spans.push(Span::raw(" "));
+        for (tab, label) in [(Tab::Disk, " 1 Disk "), (Tab::Docker, " 2 Docker ")] {
+            spans.push(if tab == app.tab {
+                Span::styled(label, Style::new().fg(Color::Black).bg(Color::Cyan).bold())
+            } else {
+                Span::raw(label).dim()
+            });
+        }
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
 }
 
 fn spinner(elapsed: std::time::Duration) -> char {
     SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()]
 }
 
-fn render_scanning(frame: &mut Frame, job: &ScanJob) {
+fn render_scanning(frame: &mut Frame, area: Rect, job: &ScanJob) {
     let elapsed = job.started.elapsed();
     let spinner = spinner(elapsed);
     let progress = &job.progress;
@@ -66,19 +97,24 @@ fn render_scanning(frame: &mut Frame, job: &ScanJob) {
         Line::from("q to quit").dim(),
     ];
 
-    let area = centered(frame.area(), 72, lines.len() as u16 + 2);
-    let block = Block::bordered().title(" where-is-my-mem ");
+    let area = centered(area, 72, lines.len() as u16 + 2);
+    let block = Block::bordered().title(" Disk ");
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn render_browser(frame: &mut Frame, browser: &mut Browser) {
-    let [header, top, map, footer] = Layout::vertical([
-        Constraint::Length(1),
+fn render_browser(
+    frame: &mut Frame,
+    header: Rect,
+    body: Rect,
+    browser: &mut Browser,
+    has_tabs: bool,
+) {
+    let [top, map, footer] = Layout::vertical([
         Constraint::Percentage(45),
         Constraint::Min(4),
         Constraint::Length(1),
     ])
-    .areas(frame.area());
+    .areas(body);
     let [list, extensions] =
         Layout::horizontal([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(top);
 
@@ -86,19 +122,14 @@ fn render_browser(frame: &mut Frame, browser: &mut Browser) {
     render_entries(frame, list, browser);
     render_extensions(frame, extensions, browser);
     render_treemap(frame, map, browser);
-    render_footer(frame, footer, browser);
+    render_footer(frame, footer, browser, has_tabs);
     render_overlay(frame, browser);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, browser: &Browser) {
     let node = browser.tree.node(browser.current);
     let line = Line::from(vec![
-        Span::raw(" where-is-my-mem ").reversed().bold(),
-        Span::raw(format!(
-            " {} ",
-            browser.tree.path(browser.current).display()
-        ))
-        .bold(),
+        Span::raw(format!("{} ", browser.tree.path(browser.current).display())).bold(),
         Span::raw(format!(
             "· {} · {} files · {}",
             human_size(node.size(browser.mode)),
@@ -120,11 +151,7 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     // Only build rows for the visible window: directories can hold millions of entries.
     let height = block.inner(area).height.saturating_sub(1) as usize;
     browser.list_height = height;
-    if browser.selected < browser.list_offset {
-        browser.list_offset = browser.selected;
-    } else if browser.selected >= browser.list_offset + height {
-        browser.list_offset = browser.selected + 1 - height;
-    }
+    browser.list_offset = scroll_into_view(browser.selected, browser.list_offset, height);
     let visible = browser
         .entries()
         .iter()
@@ -247,25 +274,23 @@ fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     treemap_view::render(frame.buffer_mut(), inner, browser);
 }
 
-fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser) {
+fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: bool) {
     let left_line = match &browser.status {
         Some(Status::Info(text)) => Line::from(format!(" ✓ {text}")).green(),
         Some(Status::Error(text)) => Line::from(format!(" ✗ {text}")).red().bold(),
         None => {
-            let keys = [
+            let mut keys = vec![
                 ("↑↓", "move"),
                 ("⏎/→", "open"),
                 ("⌫/←", "up"),
                 ("a", "size mode"),
                 ("d", "trash"),
-                ("q", "quit"),
             ];
-            let mut spans = Vec::new();
-            for (key, action) in keys {
-                spans.push(key_hint(key));
-                spans.push(Span::raw(format!(" {action}  ")));
+            if has_tabs {
+                keys.push(("⇥", "docker"));
             }
-            Line::from(spans)
+            keys.push(("q", "quit"));
+            key_hints(&keys)
         }
     };
     // A status message gets the whole row; otherwise show the scan summary.
@@ -353,6 +378,28 @@ fn key_hint(key: &str) -> Span<'static> {
     Span::raw(format!(" {key} ")).reversed()
 }
 
+/// A footer line of `key action` pairs.
+fn key_hints(keys: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (key, action) in keys {
+        spans.push(key_hint(key));
+        spans.push(Span::raw(format!(" {action}  ")));
+    }
+    Line::from(spans)
+}
+
+/// New offset of a scrolling list so that row `selected` is visible in a
+/// window of `height` rows that currently starts at `offset`.
+fn scroll_into_view(selected: usize, offset: usize, height: usize) -> usize {
+    if selected < offset {
+        selected
+    } else if height > 0 && selected >= offset + height {
+        selected + 1 - height
+    } else {
+        offset
+    }
+}
+
 /// A `width` × `height` rectangle in the middle of `area`, shrunk to fit.
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let (width, height) = (width.min(area.width), height.min(area.height));
@@ -391,7 +438,7 @@ fn bar(fraction: f64, width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{bar, centered, truncate_left};
+    use super::{bar, centered, scroll_into_view, truncate_left};
     use ratatui::layout::Rect;
 
     #[test]
@@ -414,6 +461,16 @@ mod tests {
             10
         );
         assert_eq!(truncate_left("abc", 0), "…");
+    }
+
+    #[test]
+    fn scrolling_keeps_the_selection_visible() {
+        assert_eq!(scroll_into_view(0, 0, 10), 0);
+        assert_eq!(scroll_into_view(9, 0, 10), 0);
+        assert_eq!(scroll_into_view(10, 0, 10), 1);
+        assert_eq!(scroll_into_view(3, 5, 10), 3);
+        assert_eq!(scroll_into_view(50, 5, 10), 41);
+        assert_eq!(scroll_into_view(7, 5, 0), 5);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! where-is-my-mem: a terminal disk usage analyzer inspired by WinDirStat.
 
 mod app;
+mod docker;
 mod extensions;
 mod format;
 mod scan;

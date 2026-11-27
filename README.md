@@ -1,17 +1,49 @@
 # where-is-my-mem
 
 A disk usage analyzer for the terminal, inspired by [WinDirStat](https://windirstat.net/).
-It scans a directory in parallel, then shows:
+
+The **Disk** tab scans a directory in parallel, then shows:
 
 - the **folder list**, sorted by size, with share of the parent and file counts;
 - the **extensions list**, with the space each file type takes and its colour;
 - a **treemap** of the current folder: every file is a rectangle proportional to its size,
   coloured by extension.
 
+When Docker is installed, the **Docker** tab lists the images by size, with what uses
+each one, to see at a glance what can be cleaned up.
+
+## Building
+
+You need Rust 1.88 or newer. Install it with [rustup](https://rustup.rs/), then:
+
+```bash
+cargo build --release
+```
+
+The binary is `target/release/where-is-my-mem` (`.exe` on Windows). To install it in
+`~/.cargo/bin`, which rustup puts on your `PATH`:
+
+```bash
+cargo install --path .
+```
+
+Linux, macOS and Windows are supported. On Linux you can also build a fully static
+binary, which runs on any x86_64 distribution without dependencies:
+
+```bash
+rustup target add x86_64-unknown-linux-musl
+```
+
+```bash
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+The result is in `target/x86_64-unknown-linux-musl/release/`.
+
 ## Usage
 
 ```bash
-cargo run --release -- /path/to/analyze
+where-is-my-mem /path/to/analyze
 ```
 
 ```text
@@ -28,33 +60,69 @@ Options:
   -V, --version       Print version
 ```
 
-| Key                | Action                                 |
-|--------------------|----------------------------------------|
-| `↑` `↓` / `k` `j`  | Move the selection                     |
-| `PgUp` `PgDn`      | Move by one page                       |
-| `Home` `End` / `g` `G` | First / last entry                 |
-| `Enter` `→` / `l`  | Open the selected folder               |
-| `Backspace` `←` / `h` | Go to the parent folder             |
-| `a`                | Toggle disk usage / apparent size      |
-| `d` / `Delete`     | Move the selection to the trash (asks for confirmation) |
-| `q` `Esc` `Ctrl-C` | Quit                                   |
+| Key                    | Action                                                  |
+|------------------------|---------------------------------------------------------|
+| `Tab` / `1` `2`        | Switch between the Disk and Docker tabs                 |
+| `↑` `↓` / `k` `j`      | Move the selection                                      |
+| `PgUp` `PgDn`          | Move by one page                                        |
+| `Home` `End` / `g` `G` | First / last entry                                      |
+| `q` `Esc` `Ctrl-C`     | Quit                                                    |
+| **Disk tab**           |                                                         |
+| `Enter` `→` / `l`      | Open the selected folder                                |
+| `Backspace` `←` / `h`  | Go to the parent folder                                 |
+| `a`                    | Toggle disk usage / apparent size                       |
+| `d` / `Delete`         | Move the selection to the trash (asks for confirmation) |
+| **Docker tab**         |                                                         |
+| `r`                    | Read the images from Docker again                       |
 
 The treemap uses 24-bit colours; most modern terminals support them.
+
+### Docker tab
+
+The tab appears only when a `docker` executable is on the `PATH`. Images are read the
+first time the tab is opened, and again with `r`; the disk scan keeps running meanwhile.
+
+| Column     | Meaning                                                                 |
+|------------|-------------------------------------------------------------------------|
+| Image      | First tag, `+N` when there are more; `<none>` for untagged images        |
+| ID         | Short image ID, as in `docker image ls`                                  |
+| Created    | When the image was built                                                 |
+| Size       | Size of the image, layers shared with other images included             |
+| Containers | How many containers use it, and how many of them are running            |
+| Status     | See below                                                                |
+
+| Status     | Meaning                                                              |
+|------------|----------------------------------------------------------------------|
+| `in use`   | A running container uses it                                          |
+| `stopped`  | Only stopped containers use it: remove them first to remove the image |
+| `unused`   | Tagged, no container uses it: `docker image prune -a` removes it      |
+| `dangling` | Untagged, no container uses it: `docker image prune` removes it       |
+
+The panel below the table shows the selected image's tags, full ID, exact size and the
+names and states of its containers. The header shows Docker's own totals from
+`docker system df`, where shared layers are counted once, so they are smaller than the
+sum of the Size column. Sizes use decimal units (MB, GB) like the Docker CLI, so they
+can be compared with `docker image ls`.
 
 ## How it works
 
 ```text
 src/
 ├── main.rs              CLI parsing, starts the app
-├── app.rs               app state (scanning → browsing) and event loop
+├── app/
+│   ├── mod.rs           app state, tabs, event loop, disk scan in the background
+│   ├── disk.rs          disk tab: navigation, size modes, move to trash
+│   └── docker.rs        Docker tab: background loading, selection
 ├── scan.rs              parallel scanner (rayon) → recursive ScanNode tree
 ├── tree.rs              arena tree (Vec<Node> + NodeId), sorting, paths
 ├── extensions.rs        per-extension stats and colour assignment
 ├── treemap.rs           squarified treemap layout, pure geometry
-├── format.rs            human-readable sizes and counts
+├── docker.rs            reads images and containers through the docker CLI
+├── format.rs            human-readable sizes, counts and ages
 └── ui/
-    ├── mod.rs           layout, folder list, extensions, header/footer
-    └── treemap_view.rs  paints the treemap with half-block "pixels"
+    ├── mod.rs           tab bar, disk tab layout, dialogs, shared helpers
+    ├── treemap_view.rs  paints the treemap with half-block "pixels"
+    └── docker_view.rs   Docker tab: images table and details
 ```
 
 - **Scanning** runs on a background thread with a dedicated rayon pool: each folder is
@@ -72,6 +140,12 @@ src/
   across filesystems it becomes a copy. Afterwards the entry is removed from the tree and
   its size is subtracted from every parent folder and from the extension statistics,
   without rescanning. Disk space is actually freed only when the trash is emptied.
+- **Docker** is read through the `docker` CLI rather than the Engine API, so contexts,
+  rootless mode, Docker Desktop and remote hosts work as they do in the terminal.
+  `docker image ls` only prints rounded sizes, so images are listed by ID and read with
+  `docker image inspect`, which reports bytes; containers are inspected to learn which
+  image each one uses and its state. Dangling images are requested explicitly with
+  `--filter dangling=true`, because since Docker 29 `docker image ls` hides them.
 
 ## Development
 
@@ -86,6 +160,9 @@ cargo clippy --all-targets
 ## Roadmap
 
 - [x] Move the selection to the trash, with confirmation
+- [x] Docker tab: images by size and status
+- [ ] Docker tab: remove the selected image, with confirmation
+- [ ] Docker tab: containers, volumes and build cache
 - [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder
