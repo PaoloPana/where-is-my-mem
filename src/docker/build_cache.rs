@@ -1,6 +1,6 @@
 //! BuildKit's build cache, read from `docker system df --verbose`.
 
-use super::{Row, field, parse_human_size};
+use super::{Row, field, parse_human_size, run};
 
 #[derive(Debug, Clone, Default)]
 pub struct CacheRecord {
@@ -72,6 +72,31 @@ impl CacheRecord {
     }
 }
 
+/// Removes the build cache records that are neither in use nor shared with
+/// an image: the ones marked reclaimable. Blocking: call it off the UI thread.
+///
+/// This is `docker builder prune` without `--all`: with it, Docker also
+/// drops the records shared with images, which frees nothing while those
+/// images exist and only slows down the next builds. Returns Docker's total
+/// of the space reclaimed, such as `11MB`, when it prints one.
+pub fn prune_build_cache() -> Result<Option<String>, String> {
+    run(&["builder", "prune", "--force"]).map(|output| reclaimed_total(&output))
+}
+
+/// The total at the end of `docker builder prune`'s output.
+fn reclaimed_total(output: &str) -> Option<String> {
+    output
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let line = line.trim();
+            line.strip_prefix("Total reclaimed space:")
+                .or_else(|| line.strip_prefix("Total:"))
+        })
+        .map(|total| total.trim().to_owned())
+        .filter(|total| !total.is_empty())
+}
+
 /// Build cache records from `docker system df --verbose`, largest first.
 pub(super) fn from_rows(rows: Vec<Row>) -> Vec<CacheRecord> {
     let flag = |row: &Row, name: &str| field(row, name) == "true";
@@ -125,6 +150,23 @@ mod tests {
         assert_eq!(copy.usage_count, 3);
         assert_eq!(copy.last_used_since, "2 minutes ago");
         assert!(copy.shared);
+    }
+
+    #[test]
+    fn reads_the_reclaimed_total() {
+        // `docker builder prune --force` (Docker 29).
+        let output = "ID\t\t\t\t\t\tRECLAIMABLE\tSIZE\t\tLAST ACCESSED\n\
+                      7yl4kw2nrd4eyqdyrhwjoqfet*\ttrue\t0B\t33 minutes ago\n\
+                      d4rqw4513pbrztpa5a3o7n0om*\ttrue\t11MB\t33 minutes ago\n\
+                      Total:\t11MB\n";
+        assert_eq!(reclaimed_total(output).as_deref(), Some("11MB"));
+        assert_eq!(
+            reclaimed_total("Deleted build cache objects:\nabc\n\nTotal reclaimed space: 1.2GB\n")
+                .as_deref(),
+            Some("1.2GB")
+        );
+        assert_eq!(reclaimed_total("Total:\t\n"), None);
+        assert_eq!(reclaimed_total(""), None);
     }
 
     #[test]

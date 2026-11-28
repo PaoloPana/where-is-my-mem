@@ -94,6 +94,7 @@ Options:
 | **Docker tab**         |                                                         |
 | `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
 | `d` / `Delete`         | Remove the selected image or stopped container, or delete the selected unused volume (asks for confirmation) |
+| `p`                    | In Build cache: prune the reclaimable records (asks for confirmation) |
 | `r`                    | Read everything from Docker again                       |
 
 | Mouse                          | Action                                         |
@@ -158,6 +159,7 @@ the mouse. What can go, and what the footer says instead when something cannot:
 | Images     | `unused` and `dangling` images, with all their tags | names the containers using it: remove them first |
 | Containers | stopped ones (exited, created)   | it is running: stop it first                     |
 | Volumes    | `unused` ones, and their data    | names the containers mounting it: remove them first |
+| Build cache | with `p`, all `reclaimable` records at once | says there is nothing to prune             |
 
 The dialog says what goes and what stays: an image's shared layers stay, a container's
 volumes stay (they then show up as unused in Volumes), and a volume's data is deleted
@@ -165,6 +167,13 @@ for good, since volumes have no trash. Nothing is removed with `--force`, so Doc
 itself still refuses if the state changed after the list was read (a container started,
 or started using the volume), and the reason is shown. Afterwards everything is read
 again, as Docker's totals and the other lists change.
+
+The build cache is pruned as a whole, like `docker builder prune` does, rather than one
+record at a time. The dialog says how many records go and roughly how much space they
+take; records in use or shared with images stay, and the footer then reports the space
+Docker reclaimed. `--all` is not used: it also drops the shared records, which frees
+nothing while their images exist and only makes the next builds slower. Once such an
+image is removed, its records become reclaimable and the next prune takes them.
 
 ## How it works
 
@@ -226,7 +235,8 @@ src/
   for untagged images): removing by ID fails while an image has several tags, and
   reading them again leaves alone a tag moved to another image since the list was shown.
   Containers are removed by ID with `docker container rm`, without `--volumes`, and
-  volumes by name with `docker volume rm`.
+  volumes by name with `docker volume rm`. The build cache is pruned with
+  `docker builder prune --force`, after the app's own confirmation.
 
 ## Development
 
@@ -245,7 +255,7 @@ cargo clippy --all-targets
 - [x] Docker tab: remove the selected image, with confirmation
 - [x] Docker tab: containers, volumes and build cache
 - [x] Docker tab: remove stopped containers and unused volumes
-- [ ] Docker tab: prune the build cache
+- [x] Docker tab: prune the build cache
 - [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder

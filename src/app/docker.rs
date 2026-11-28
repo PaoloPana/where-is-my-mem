@@ -1,6 +1,6 @@
 //! The Docker tab: images, containers, volumes and build cache, each listed
 //! by size, loaded in the background; images, stopped containers and unused
-//! volumes can be removed after confirmation.
+//! volumes can be removed, and the build cache pruned, after confirmation.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -11,7 +11,7 @@ use ratatui::layout::{Position, Rect};
 
 use super::Status;
 use super::list::ListCursor;
-use crate::docker::{self, CacheRecord, Container, Image, Snapshot, Volume};
+use crate::docker::{self, CacheRecord, CacheStatus, Container, Image, Snapshot, Volume};
 
 /// The lists of the Docker tab.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -90,7 +90,7 @@ pub enum DockerOverlay {
 pub struct RemoveJob {
     pub target: Removable,
     pub started: Instant,
-    rx: Receiver<Result<(), String>>,
+    rx: Receiver<Result<Option<String>, String>>,
 }
 
 /// Something the user asked to remove, as it was listed.
@@ -99,6 +99,11 @@ pub enum Removable {
     Image(Image),
     Container(Container),
     Volume(Volume),
+    /// The reclaimable build cache records, as many and as large as listed.
+    BuildCache {
+        records: usize,
+        size: u64,
+    },
 }
 
 impl Removable {
@@ -117,19 +122,35 @@ impl Removable {
         }
     }
 
+    /// The reclaimable part of the build cache, if there is any.
+    fn reclaimable_build_cache(tab: &DockerTab) -> Option<Self> {
+        let reclaimable: Vec<&CacheRecord> = tab
+            .build_cache()
+            .iter()
+            .filter(|r| r.status() == CacheStatus::Reclaimable)
+            .collect();
+        (!reclaimable.is_empty()).then(|| Removable::BuildCache {
+            records: reclaimable.len(),
+            size: reclaimable.iter().filter_map(|r| r.size).sum(),
+        })
+    }
+
     /// Short name for messages.
     pub fn label(&self) -> String {
         match self {
             Removable::Image(image) => image.label().to_owned(),
             Removable::Container(container) => container.name.clone(),
             Removable::Volume(volume) => volume.label().to_owned(),
+            Removable::BuildCache { .. } => "the build cache".to_owned(),
         }
     }
 
-    /// "remove", or "delete" for volumes, whose data goes for good.
+    /// "remove"; "delete" for volumes, whose data goes for good; "prune"
+    /// for the build cache.
     pub fn verb(&self) -> &'static str {
         match self {
             Removable::Volume(_) => "delete",
+            Removable::BuildCache { .. } => "prune",
             _ => "remove",
         }
     }
@@ -137,6 +158,7 @@ impl Removable {
     fn done(&self) -> &'static str {
         match self {
             Removable::Volume(_) => "Deleted",
+            Removable::BuildCache { .. } => "Pruned",
             _ => "Removed",
         }
     }
@@ -146,15 +168,21 @@ impl Removable {
             Removable::Image(image) => image.removal_blocker(),
             Removable::Container(container) => container.removal_blocker(),
             Removable::Volume(volume) => volume.removal_blocker(),
+            Removable::BuildCache { .. } => None,
         }
     }
 
-    /// Blocking: runs on a background thread.
-    fn remove(&self) -> Result<(), String> {
+    /// Blocking: runs on a background thread. May return a detail for the
+    /// footer, such as the space a prune reclaimed.
+    fn remove(&self) -> Result<Option<String>, String> {
         match self {
-            Removable::Image(image) => docker::remove_image(&image.id),
-            Removable::Container(container) => docker::remove_container(&container.id),
-            Removable::Volume(volume) => docker::remove_volume(&volume.name),
+            Removable::Image(image) => docker::remove_image(&image.id).map(|()| None),
+            Removable::Container(container) => {
+                docker::remove_container(&container.id).map(|()| None)
+            }
+            Removable::Volume(volume) => docker::remove_volume(&volume.name).map(|()| None),
+            Removable::BuildCache { .. } => docker::prune_build_cache()
+                .map(|total| total.map(|total| format!("{total} reclaimed"))),
         }
     }
 
@@ -163,6 +191,7 @@ impl Removable {
             Removable::Image(_) => DockerView::Images,
             Removable::Container(_) => DockerView::Containers,
             Removable::Volume(_) => DockerView::Volumes,
+            Removable::BuildCache { .. } => DockerView::BuildCache,
         }
     }
 }
@@ -312,8 +341,27 @@ impl DockerTab {
             KeyCode::Right | KeyCode::Char('l') => self.view = self.view.shifted(1),
             KeyCode::Left | KeyCode::Char('h') => self.view = self.view.shifted(-1),
             KeyCode::Char('r') => self.refresh(),
+            KeyCode::Char('d') | KeyCode::Delete if view == DockerView::BuildCache => {
+                self.status = Some(Status::Error(
+                    "Build cache records are not removed one by one: p prunes the reclaimable ones"
+                        .into(),
+                ));
+            }
             KeyCode::Char('d') | KeyCode::Delete => self.ask_remove(),
+            KeyCode::Char('p') if view == DockerView::BuildCache => self.ask_prune(),
             _ => {}
+        }
+    }
+
+    /// Asks to prune the reclaimable build cache, or says there is none.
+    fn ask_prune(&mut self) {
+        match Removable::reclaimable_build_cache(self) {
+            Some(target) => self.overlay = Some(DockerOverlay::ConfirmRemove(target)),
+            None => {
+                self.status = Some(Status::Error(
+                    "Nothing to prune: no build cache record is reclaimable".into(),
+                ));
+            }
         }
     }
 
@@ -402,6 +450,9 @@ impl DockerTab {
                 snapshot.containers.retain(|c| c.id != container.id);
             }
             Removable::Volume(volume) => snapshot.volumes.retain(|v| v.name != volume.name),
+            Removable::BuildCache { .. } => snapshot
+                .build_cache
+                .retain(|r| r.status() != CacheStatus::Reclaimable),
         }
         let view = target.view();
         let len = self.len(view);
@@ -424,9 +475,13 @@ impl DockerTab {
         };
         let label = job.target.label();
         match result {
-            Ok(()) => {
+            Ok(detail) => {
                 self.forget(&job.target);
-                self.status = Some(Status::Info(format!("{} {label}", job.target.done())));
+                let done = job.target.done();
+                self.status = Some(Status::Info(match detail {
+                    Some(detail) => format!("{done} {label}: {detail}"),
+                    None => format!("{done} {label}"),
+                }));
             }
             Err(e) => {
                 let (verb, reason) = (job.target.verb(), e.lines().next().unwrap_or_default());
@@ -497,6 +552,67 @@ mod tests {
         assert_eq!(tab.len(DockerView::Containers), 1);
         assert_eq!(tab.containers.selected, 0);
         assert_eq!(target.label(), "c-b");
+    }
+
+    fn record(id: &str, size: u64, shared: bool) -> CacheRecord {
+        CacheRecord {
+            id: id.into(),
+            size: Some(size),
+            shared,
+            ..CacheRecord::default()
+        }
+    }
+
+    #[test]
+    fn prune_covers_only_reclaimable_records() {
+        let mut tab = DockerTab {
+            view: DockerView::BuildCache,
+            snapshot: Some(Snapshot {
+                build_cache: vec![
+                    record("a", 11_000_000, false),
+                    record("b", 9_000_000, true),
+                    record("c", 63, false),
+                ],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        tab.handle_key(KeyEvent::from(KeyCode::Char('p')));
+        let Some(DockerOverlay::ConfirmRemove(target)) = &tab.overlay else {
+            panic!("no confirmation");
+        };
+        assert!(matches!(
+            target,
+            Removable::BuildCache {
+                records: 2,
+                size: 11_000_063
+            }
+        ));
+        assert_eq!(target.verb(), "prune");
+        let target = target.clone();
+
+        tab.forget(&target);
+        let left: Vec<_> = tab.build_cache().iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(left, ["b"], "the shared record stays");
+    }
+
+    #[test]
+    fn nothing_to_prune_and_no_single_removal() {
+        let mut tab = DockerTab {
+            view: DockerView::BuildCache,
+            snapshot: Some(Snapshot {
+                build_cache: vec![record("b", 9_000_000, true)],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        tab.handle_key(KeyEvent::from(KeyCode::Char('p')));
+        assert!(tab.overlay.is_none());
+        assert!(matches!(&tab.status, Some(Status::Error(e)) if e.starts_with("Nothing to prune")));
+
+        tab.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(tab.overlay.is_none());
+        assert!(matches!(&tab.status, Some(Status::Error(e)) if e.contains("p prunes")));
     }
 
     #[test]

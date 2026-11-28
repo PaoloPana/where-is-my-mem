@@ -342,7 +342,7 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
             match tab.view {
                 DockerView::Images | DockerView::Containers => keys.push(("d", "remove")),
                 DockerView::Volumes => keys.push(("d", "delete")),
-                DockerView::BuildCache => {}
+                DockerView::BuildCache => keys.push(("p", "prune")),
             }
             keys.extend([("r", "refresh"), ("⇥", "disk"), ("q", "quit")]);
             key_hints(&keys)
@@ -357,6 +357,7 @@ fn removal_words(target: &Removable) -> (&'static str, &'static str) {
         Removable::Image(_) => ("Remove image", "Removing the image…"),
         Removable::Container(_) => ("Remove container", "Removing the container…"),
         Removable::Volume(_) => ("Delete volume", "Deleting the volume…"),
+        Removable::BuildCache { .. } => ("Prune build cache", "Pruning the build cache…"),
     }
 }
 
@@ -371,6 +372,9 @@ fn render_overlay(frame: &mut Frame, tab: &DockerTab) {
                 Removable::Image(image) => images::confirm_lines(image, text_width),
                 Removable::Container(container) => containers::confirm_lines(container, text_width),
                 Removable::Volume(volume) => volumes::confirm_lines(volume, text_width),
+                Removable::BuildCache { records, size } => {
+                    build_cache::confirm_lines(*records, *size)
+                }
             };
             (removal_words(target).0, lines)
         }

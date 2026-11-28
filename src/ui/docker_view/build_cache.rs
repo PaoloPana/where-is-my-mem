@@ -12,6 +12,7 @@ use super::{
 };
 use crate::app::DockerTab;
 use crate::docker::{CacheRecord, CacheStatus};
+use crate::ui::confirm_hint;
 
 const COLUMNS: [Column; 6] = [
     column("Step", Constraint::Fill(1)),
@@ -81,6 +82,24 @@ pub(super) fn render(
     );
 }
 
+/// The prune confirmation, for `records` reclaimable records of `size` bytes.
+pub(super) fn confirm_lines(records: usize, size: u64) -> Vec<Line<'static>> {
+    let plural = if records == 1 { "" } else { "s" };
+    vec![
+        Line::from("Prune the build cache?").bold(),
+        Line::default(),
+        Line::from(format!(
+            "Removes {records} reclaimable record{plural}, about {}.",
+            size_text(Some(size))
+        )),
+        Line::from("Records in use or shared with images stay.").dim(),
+        Line::default(),
+        Line::from("Builds that need them again will be slower until the cache is rebuilt.").dim(),
+        Line::default(),
+        confirm_hint("prune"),
+    ]
+}
+
 /// What produced the record, or its ID when Docker gives no description.
 fn step(record: &CacheRecord) -> String {
     if record.description.is_empty() {
@@ -111,6 +130,12 @@ fn detail_lines(record: &CacheRecord) -> Vec<Line<'static>> {
             vec![
                 status_span(status.label(), color(status)).bold(),
                 Span::raw(format!("  {}", status.explanation())),
+                Span::raw(if status == CacheStatus::Reclaimable {
+                    "  Press p to prune the reclaimable records."
+                } else {
+                    ""
+                })
+                .dim(),
             ],
         ),
         field("Step", vec![Span::raw(step(record))]),
@@ -139,6 +164,16 @@ mod tests {
         assert_eq!(step(&record), "k1");
         record.description = "[2/5] RUN make".into();
         assert_eq!(step(&record), "[2/5] RUN make");
+    }
+
+    #[test]
+    fn prune_confirmation_counts_records() {
+        let lines: Vec<String> = confirm_lines(3, 11_000_063).iter().map(text).collect();
+        assert_eq!(lines[0], "Prune the build cache?");
+        assert_eq!(lines[2], "Removes 3 reclaimable records, about 11.0 MB.");
+        assert!(lines.last().unwrap().contains("prune"));
+        let one: Vec<String> = confirm_lines(1, 63).iter().map(text).collect();
+        assert_eq!(one[2], "Removes 1 reclaimable record, about 63 B.");
     }
 
     #[test]
