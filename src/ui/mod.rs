@@ -338,8 +338,7 @@ fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
 
 fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: bool) {
     let left_line = match &browser.status {
-        Some(Status::Info(text)) => Line::from(format!(" ✓ {text}")).green(),
-        Some(Status::Error(text)) => Line::from(format!(" ✗ {text}")).red().bold(),
+        Some(status) => status_line(status),
         None => {
             let mut keys = vec![
                 ("↑↓", "move"),
@@ -383,10 +382,7 @@ fn render_overlay(frame: &mut Frame, browser: &Browser) {
     let Some(overlay) = &browser.overlay else {
         return;
     };
-    let width = frame.area().width.saturating_sub(4).min(76);
-    // Borders and padding take two columns on each side.
-    let text_width = width.saturating_sub(4) as usize;
-
+    let text_width = dialog_text_width(frame.area());
     let lines = match overlay {
         Overlay::ConfirmTrash { id, path } => {
             let node = browser.tree.node(*id);
@@ -407,12 +403,7 @@ fn render_overlay(frame: &mut Frame, browser: &Browser) {
                 Line::default(),
                 Line::from("Disk space is freed when the trash is emptied.").dim(),
                 Line::default(),
-                Line::from(vec![
-                    key_hint("y"),
-                    Span::raw(" move to trash    "),
-                    key_hint("any other key"),
-                    Span::raw(" cancel"),
-                ]),
+                confirm_hint("move to trash"),
             ]
         }
         Overlay::Trashing(job) => vec![
@@ -426,14 +417,50 @@ fn render_overlay(frame: &mut Frame, browser: &Browser) {
         ],
     };
 
+    render_dialog(frame, "Move to trash", lines);
+}
+
+const DIALOG_MAX_WIDTH: u16 = 76;
+
+/// Columns available for text in a dialog: borders and padding take two
+/// columns on each side.
+fn dialog_text_width(screen: Rect) -> usize {
+    screen
+        .width
+        .saturating_sub(4)
+        .min(DIALOG_MAX_WIDTH)
+        .saturating_sub(4) as usize
+}
+
+/// Draws a dialog box holding `lines`, centred over the whole screen.
+fn render_dialog(frame: &mut Frame, title: &str, lines: Vec<Line>) {
+    let width = frame.area().width.saturating_sub(4).min(DIALOG_MAX_WIDTH);
     // Two rows of border and two of padding around the text.
     let area = centered(frame.area(), width, lines.len() as u16 + 4);
     let block = Block::bordered()
-        .title(" Move to trash ")
+        .title(format!(" {title} "))
         .border_style(Style::new().fg(Color::Yellow))
         .padding(Padding::uniform(1));
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The last line of a confirmation dialog.
+fn confirm_hint(action: &str) -> Line<'static> {
+    Line::from(vec![
+        key_hint("y"),
+        Span::raw(format!(" {action}    ")),
+        key_hint("any other key"),
+        Span::raw(" cancel"),
+    ])
+}
+
+/// A footer line reporting how the last action went.
+fn status_line(status: &Status) -> Line<'static> {
+    match status {
+        Status::Info(text) => Line::from(format!(" ✓ {text}")).green(),
+        Status::Error(text) => Line::from(format!(" ✗ {text}")).red().bold(),
+    }
 }
 
 fn key_hint(key: &str) -> Span<'static> {

@@ -117,6 +117,35 @@ impl Image {
             ImageStatus::Unused
         }
     }
+
+    /// The first tag, or the short ID for an untagged image: enough to
+    /// recognise it in a message.
+    pub fn label(&self) -> &str {
+        self.tags
+            .first()
+            .map_or_else(|| self.short_id(), String::as_str)
+    }
+
+    /// Why the image cannot be removed, if it cannot: Docker refuses while
+    /// containers use it, and removing containers could lose their data.
+    pub fn removal_blocker(&self) -> Option<String> {
+        const SHOWN: usize = 3;
+        if self.containers.is_empty() {
+            return None;
+        }
+        let mut list = self
+            .containers
+            .iter()
+            .take(SHOWN)
+            .map(|c| format!("{} ({})", c.name, c.state))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = self.containers.len().saturating_sub(SHOWN);
+        if more > 0 {
+            list.push_str(&format!(" and {more} more"));
+        }
+        Some(format!("used by {list}; remove those containers first"))
+    }
 }
 
 /// Image totals from `docker system df`, kept as Docker formats them.
@@ -182,6 +211,34 @@ pub fn load() -> Result<Snapshot, String> {
     Ok(Snapshot { images, usage })
 }
 
+/// Removes the image with ID `id` and all its tags. Blocking: call it off
+/// the UI thread.
+///
+/// Its tags are read again first, so that a tag moved to another image since
+/// the list was loaded is left alone. Without `--force`, Docker refuses to
+/// remove an image that containers use.
+pub fn remove_image(id: &str) -> Result<(), String> {
+    let current = inspect::<ImageInspect>("image", &[id.to_owned()])?;
+    let Some(image) = current.into_iter().next().map(Image::from) else {
+        return Err("the image no longer exists".into());
+    };
+    let refs = removal_refs(&image);
+    let mut args = vec!["image", "rm"];
+    args.extend(refs.iter().map(String::as_str));
+    run(&args).map(|_| ())
+}
+
+/// What to pass to `docker image rm`: every tag, because removing an image
+/// by ID fails while it has several (removing its last tag deletes it), or
+/// the ID for an untagged image.
+fn removal_refs(image: &Image) -> Vec<String> {
+    if image.tags.is_empty() {
+        vec![image.id.clone()]
+    } else {
+        image.tags.clone()
+    }
+}
+
 fn run(args: &[&str]) -> Result<String, String> {
     let output = Command::new("docker")
         .args(args)
@@ -221,7 +278,10 @@ fn inspect<T: DeserializeOwned>(kind: &str, ids: &[String]) -> Result<Vec<T>, St
 
 fn error_message(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let text = text.trim();
+    // The prefix says nothing the context does not, and takes room in the footer.
+    let text = text
+        .trim()
+        .trim_start_matches("Error response from daemon: ");
     if text.is_empty() {
         "docker failed without an error message".to_owned()
     } else {
@@ -495,6 +555,53 @@ mod tests {
             }
         );
         assert_eq!(parse_usage("not json\n"), None);
+    }
+
+    #[test]
+    fn removal_uses_tags_or_the_id() {
+        let images = images();
+        assert_eq!(removal_refs(&images[0]), ["nginx:latest", "nginx:1.27"]);
+        assert_eq!(removal_refs(&images[1]), [images[1].id.clone()]);
+        assert_eq!(images[0].label(), "nginx:latest");
+        assert_eq!(images[1].label(), "a1b2c3d4e5f6");
+    }
+
+    #[test]
+    fn only_images_without_containers_can_be_removed() {
+        let images = images();
+        assert_eq!(images[1].removal_blocker(), None);
+        assert_eq!(
+            images[0].removal_blocker().as_deref(),
+            Some("used by api (running), web (exited); remove those containers first")
+        );
+
+        let mut busy = images[2].clone();
+        busy.containers = (1..=5)
+            .map(|i| Container {
+                name: format!("c{i}"),
+                state: "exited".into(),
+            })
+            .collect();
+        assert_eq!(
+            busy.removal_blocker().as_deref(),
+            Some(
+                "used by c1 (exited), c2 (exited), c3 (exited) and 2 more; \
+                 remove those containers first"
+            )
+        );
+    }
+
+    #[test]
+    fn error_messages_drop_the_daemon_prefix() {
+        assert_eq!(
+            error_message(b"Error response from daemon: conflict: unable to remove\n"),
+            "conflict: unable to remove"
+        );
+        assert_eq!(error_message(b"permission denied\n"), "permission denied");
+        assert_eq!(
+            error_message(b"  \n"),
+            "docker failed without an error message"
+        );
     }
 
     #[test]

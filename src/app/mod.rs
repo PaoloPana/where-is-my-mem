@@ -4,8 +4,8 @@ mod disk;
 mod docker;
 mod mouse;
 
-pub use disk::{Browser, Overlay, Status};
-pub use docker::DockerTab;
+pub use disk::{Browser, Overlay};
+pub use docker::{DockerOverlay, DockerTab};
 
 use std::io;
 use std::path::PathBuf;
@@ -41,6 +41,12 @@ pub struct App {
     /// Where each tab's name was last drawn; kept up to date by the renderer.
     pub tab_hitboxes: Vec<(Rect, Tab)>,
     should_quit: bool,
+}
+
+/// Outcome of the last action, shown in a tab's footer until the next key.
+pub enum Status {
+    Info(String),
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +153,7 @@ impl App {
             Phase::Scanning(_) => true,
             Phase::Browsing(browser) => matches!(browser.overlay, Some(Overlay::Trashing(_))),
         };
-        disk_busy || self.docker.as_ref().is_some_and(DockerTab::is_loading)
+        disk_busy || self.docker.as_ref().is_some_and(DockerTab::is_busy)
     }
 
     fn switch_to(&mut self, tab: Tab) {
@@ -193,12 +199,14 @@ impl App {
         }
     }
 
-    /// Whether the disk tab shows a dialog, which then takes all the input.
+    /// Whether the active tab shows a dialog, which then takes all the input.
     fn dialog_open(&self) -> bool {
-        matches!(
-            (self.tab, &self.phase),
-            (Tab::Disk, Phase::Browsing(browser)) if browser.overlay.is_some()
-        )
+        match self.tab {
+            Tab::Disk => {
+                matches!(&self.phase, Phase::Browsing(browser) if browser.overlay.is_some())
+            }
+            Tab::Docker => self.docker.as_ref().is_some_and(|d| d.overlay.is_some()),
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -210,8 +218,10 @@ impl App {
         }
         // An open dialog takes every key, including `q`, Esc and Tab.
         if self.dialog_open() {
-            if let Phase::Browsing(browser) = &mut self.phase {
-                browser.handle_overlay_key(key);
+            match (self.tab, &mut self.phase, &mut self.docker) {
+                (Tab::Disk, Phase::Browsing(browser), _) => browser.handle_overlay_key(key),
+                (Tab::Docker, _, Some(docker)) => docker.handle_overlay_key(key),
+                _ => {}
             }
             return;
         }

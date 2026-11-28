@@ -6,8 +6,10 @@
 //! │ images table: name, ID, created, size, containers, status    │
 //! ├──────────────────────────────────────────────────────────────┤
 //! │ details of the selected image                                │
-//! └ footer: key bindings ────────────────────────────────────────┘
+//! └ footer: key bindings or status ──────────────────────────────┘
 //! ```
+//!
+//! The removal confirmation is drawn on top.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,8 +19,11 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 
-use super::{centered, key_hints, rows_below_header, scroll_into_view, spinner};
-use crate::app::DockerTab;
+use super::{
+    centered, confirm_hint, dialog_text_width, key_hints, render_dialog, rows_below_header,
+    scroll_into_view, spinner, status_line, truncate_left,
+};
+use crate::app::{DockerOverlay, DockerTab};
 use crate::docker::{Image, ImageStatus, parse_rfc3339};
 use crate::format::{human_age, human_count, human_size_decimal};
 
@@ -42,6 +47,65 @@ pub fn render(frame: &mut Frame, header: Rect, body: Rect, tab: &mut DockerTab) 
         Layout::vertical([Constraint::Fill(1), Constraint::Length(10)]).areas(main);
     render_table(frame, table, tab);
     render_details(frame, details, tab);
+    render_overlay(frame, tab);
+}
+
+/// Most tags listed in the removal dialog.
+const DIALOG_TAGS: usize = 3;
+
+fn render_overlay(frame: &mut Frame, tab: &DockerTab) {
+    let Some(overlay) = &tab.overlay else {
+        return;
+    };
+    let text_width = dialog_text_width(frame.area());
+    let lines = match overlay {
+        DockerOverlay::ConfirmRemove { image } => {
+            let mut lines = vec![
+                Line::from(if image.tags.len() > 1 {
+                    format!("Remove this image and its {} tags?", image.tags.len())
+                } else {
+                    "Remove this image?".to_owned()
+                })
+                .bold(),
+                Line::default(),
+            ];
+            if image.tags.is_empty() {
+                lines.push(Line::from("<none> (untagged)"));
+            }
+            for tag in image.tags.iter().take(DIALOG_TAGS) {
+                lines.push(Line::from(truncate_left(tag, text_width)));
+            }
+            if image.tags.len() > DIALOG_TAGS {
+                lines
+                    .push(Line::from(format!("and {} more", image.tags.len() - DIALOG_TAGS)).dim());
+            }
+            lines.extend([
+                Line::from(format!(
+                    "{} · {} · {}",
+                    image.short_id(),
+                    human_size_decimal(image.size),
+                    image.status().label()
+                ))
+                .dim(),
+                Line::default(),
+                Line::from("Layers shared with other images stay on disk.").dim(),
+                Line::from("To get it back, pull or build it again.").dim(),
+                Line::default(),
+                confirm_hint("remove"),
+            ]);
+            lines
+        }
+        DockerOverlay::Removing(job) => vec![
+            Line::from(format!(
+                "{} Removing the image…",
+                spinner(job.started.elapsed())
+            ))
+            .bold(),
+            Line::default(),
+            Line::from(truncate_left(job.image.label(), text_width)),
+        ],
+    };
+    render_dialog(frame, "Remove image", lines);
 }
 
 fn status_color(status: ImageStatus) -> Color {
@@ -247,6 +311,12 @@ fn render_details(frame: &mut Frame, area: Rect, tab: &DockerTab) {
             vec![
                 status_span(status).bold(),
                 Span::raw(format!("  {}", status.explanation())),
+                Span::raw(if image.removal_blocker().is_none() {
+                    "  Press d to remove it."
+                } else {
+                    ""
+                })
+                .dim(),
             ],
         ),
         field("Tags", vec![tags]),
@@ -270,9 +340,10 @@ fn render_details(frame: &mut Frame, area: Rect, tab: &DockerTab) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
-    // A failed refresh keeps the old list on screen and explains why here.
-    let line = match (&tab.error, &tab.snapshot) {
-        (Some(error), Some(_)) => {
+    let line = match (&tab.status, &tab.error, &tab.snapshot) {
+        (Some(status), _, _) => status_line(status),
+        // A failed refresh keeps the old list on screen and explains why here.
+        (None, Some(error), Some(_)) => {
             let first = error.lines().next().unwrap_or_default();
             Line::from(format!(" ✗ Refresh failed: {first}"))
                 .red()
@@ -280,6 +351,7 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
         }
         _ => key_hints(&[
             ("↑↓", "move"),
+            ("d", "remove"),
             ("r", "refresh"),
             ("⇥", "disk"),
             ("q", "quit"),

@@ -92,6 +92,7 @@ Options:
 | `a`                    | Toggle disk usage / apparent size                       |
 | `d` / `Delete`         | Move the selection to the trash (asks for confirmation) |
 | **Docker tab**         |                                                         |
+| `d` / `Delete`         | Remove the selected image (asks for confirmation)       |
 | `r`                    | Read the images from Docker again                       |
 
 | Mouse                          | Action                                         |
@@ -136,6 +137,13 @@ names and states of its containers. The header shows Docker's own totals from
 `docker system df`, where shared layers are counted once, so they are smaller than the
 sum of the Size column. Sizes use decimal units (MB, GB) like the Docker CLI, so they
 can be compared with `docker image ls`.
+
+**Removing an image** (`d`) works on `unused` and `dangling` images. For an image that
+containers still use, even stopped ones, the footer names those containers instead:
+remove them first, since their data would be lost. The dialog lists the tags that go
+with the image; only `y` confirms. The removal never uses `--force`, so Docker itself
+still refuses if a container started using the image in the meantime, and the reason is
+shown. Afterwards the list is read again, as Docker's totals change.
 
 ## How it works
 
@@ -183,6 +191,9 @@ src/
   `docker image inspect`, which reports bytes; containers are inspected to learn which
   image each one uses and its state. Dangling images are requested explicitly with
   `--filter dangling=true`, because since Docker 29 `docker image ls` hides them.
+  To remove an image, its tags are read again and passed to `docker image rm` (by ID
+  for untagged images): removing by ID fails while an image has several tags, and
+  reading them again leaves alone a tag moved to another image since the list was shown.
 
 ## Development
 
@@ -198,7 +209,7 @@ cargo clippy --all-targets
 
 - [x] Move the selection to the trash, with confirmation
 - [x] Docker tab: images by size and status
-- [ ] Docker tab: remove the selected image, with confirmation
+- [x] Docker tab: remove the selected image, with confirmation
 - [ ] Docker tab: containers, volumes and build cache
 - [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning

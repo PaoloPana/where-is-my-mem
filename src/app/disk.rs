@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use super::Status;
 use super::mouse::{ClickTracker, WHEEL_STEP, row_at};
 use crate::extensions::ExtensionTable;
 use crate::format::human_size;
@@ -63,11 +64,6 @@ pub struct TrashJob {
     pub path: PathBuf,
     pub started: Instant,
     rx: Receiver<Result<(), String>>,
-}
-
-pub enum Status {
-    Info(String),
-    Error(String),
 }
 
 impl Browser {
