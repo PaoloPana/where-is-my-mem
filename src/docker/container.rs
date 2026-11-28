@@ -45,6 +45,13 @@ impl Container {
         matches!(self.state.as_str(), "running" | "paused" | "restarting")
     }
 
+    /// Why the container cannot be removed, if it cannot: without `--force`,
+    /// Docker refuses to remove one that is running.
+    pub fn removal_blocker(&self) -> Option<String> {
+        self.is_active()
+            .then(|| format!("it is {}; stop it first", self.state))
+    }
+
     /// Names of the volumes the container mounts.
     pub fn volumes(&self) -> impl Iterator<Item = &str> {
         self.mounts
@@ -52,6 +59,15 @@ impl Container {
             .filter(|m| m.kind == "volume")
             .filter_map(|m| m.name.as_deref())
     }
+}
+
+/// Removes the container with ID `id`, and the files in its writable layer.
+/// Blocking: call it off the UI thread.
+///
+/// Without `--force`, Docker refuses if it has started since it was listed;
+/// without `--volumes`, its volumes stay.
+pub fn remove_container(id: &str) -> Result<(), String> {
+    run(&["container", "rm", id]).map(|_| ())
 }
 
 /// All containers, running or not, largest writable layer first.
@@ -216,6 +232,21 @@ mod tests {
         assert_eq!(api.finished.as_deref(), Some("2026-11-28T08:30:46Z"));
         assert_eq!(api.size_rw, 0, "inspected without --size");
         assert_eq!(api.created, None);
+    }
+
+    #[test]
+    fn only_stopped_containers_can_be_removed() {
+        let with = |state: &str| Container {
+            state: state.into(),
+            ..Container::default()
+        };
+        assert_eq!(
+            with("running").removal_blocker().as_deref(),
+            Some("it is running; stop it first")
+        );
+        assert!(with("paused").removal_blocker().is_some());
+        assert_eq!(with("exited").removal_blocker(), None);
+        assert_eq!(with("created").removal_blocker(), None);
     }
 
     #[test]

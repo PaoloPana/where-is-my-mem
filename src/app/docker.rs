@@ -1,6 +1,6 @@
 //! The Docker tab: images, containers, volumes and build cache, each listed
-//! by size, loaded in the background; images can be removed after
-//! confirmation.
+//! by size, loaded in the background; images, stopped containers and unused
+//! volumes can be removed after confirmation.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -81,16 +81,90 @@ pub struct LoadJob {
 }
 
 pub enum DockerOverlay {
-    /// Waiting for the user to confirm removing an image (as it was listed).
-    ConfirmRemove { image: Image },
-    /// The image is being removed on a background thread.
+    /// Waiting for the user to confirm a removal.
+    ConfirmRemove(Removable),
+    /// Removing on a background thread.
     Removing(RemoveJob),
 }
 
 pub struct RemoveJob {
-    pub image: Image,
+    pub target: Removable,
     pub started: Instant,
     rx: Receiver<Result<(), String>>,
+}
+
+/// Something the user asked to remove, as it was listed.
+#[derive(Debug, Clone)]
+pub enum Removable {
+    Image(Image),
+    Container(Container),
+    Volume(Volume),
+}
+
+impl Removable {
+    /// The selected entry of `view`, if it can be removed from there.
+    fn selected_in(tab: &DockerTab, view: DockerView) -> Option<Self> {
+        let index = tab.cursor(view).selected;
+        match view {
+            DockerView::Images => tab.images().get(index).cloned().map(Removable::Image),
+            DockerView::Containers => tab
+                .containers()
+                .get(index)
+                .cloned()
+                .map(Removable::Container),
+            DockerView::Volumes => tab.volumes().get(index).cloned().map(Removable::Volume),
+            DockerView::BuildCache => None,
+        }
+    }
+
+    /// Short name for messages.
+    pub fn label(&self) -> String {
+        match self {
+            Removable::Image(image) => image.label().to_owned(),
+            Removable::Container(container) => container.name.clone(),
+            Removable::Volume(volume) => volume.label().to_owned(),
+        }
+    }
+
+    /// "remove", or "delete" for volumes, whose data goes for good.
+    pub fn verb(&self) -> &'static str {
+        match self {
+            Removable::Volume(_) => "delete",
+            _ => "remove",
+        }
+    }
+
+    fn done(&self) -> &'static str {
+        match self {
+            Removable::Volume(_) => "Deleted",
+            _ => "Removed",
+        }
+    }
+
+    fn removal_blocker(&self) -> Option<String> {
+        match self {
+            Removable::Image(image) => image.removal_blocker(),
+            Removable::Container(container) => container.removal_blocker(),
+            Removable::Volume(volume) => volume.removal_blocker(),
+        }
+    }
+
+    /// Blocking: runs on a background thread.
+    fn remove(&self) -> Result<(), String> {
+        match self {
+            Removable::Image(image) => docker::remove_image(&image.id),
+            Removable::Container(container) => docker::remove_container(&container.id),
+            Removable::Volume(volume) => docker::remove_volume(&volume.name),
+        }
+    }
+
+    fn view(&self) -> DockerView {
+        match self {
+            Removable::Image(_) => DockerView::Images,
+            Removable::Container(_) => DockerView::Containers,
+            Removable::Volume(_) => DockerView::Volumes,
+        }
+    }
 }
 
 impl DockerTab {
@@ -181,10 +255,6 @@ impl DockerTab {
         self.snapshot.as_ref().map_or(&[], |s| &s.build_cache)
     }
 
-    pub fn selected_image(&self) -> Option<&Image> {
-        self.images().get(self.images.selected)
-    }
-
     pub fn cursor(&self, view: DockerView) -> &ListCursor {
         match view {
             DockerView::Images => &self.images,
@@ -242,9 +312,7 @@ impl DockerTab {
             KeyCode::Right | KeyCode::Char('l') => self.view = self.view.shifted(1),
             KeyCode::Left | KeyCode::Char('h') => self.view = self.view.shifted(-1),
             KeyCode::Char('r') => self.refresh(),
-            KeyCode::Char('d') | KeyCode::Delete if view == DockerView::Images => {
-                self.ask_remove();
-            }
+            KeyCode::Char('d') | KeyCode::Delete => self.ask_remove(),
             _ => {}
         }
     }
@@ -270,9 +338,9 @@ impl DockerTab {
     pub(super) fn handle_overlay_key(&mut self, key: KeyEvent) {
         match self.overlay.take() {
             // Only an explicit `y` confirms; any other key cancels.
-            Some(DockerOverlay::ConfirmRemove { image }) => {
+            Some(DockerOverlay::ConfirmRemove(target)) => {
                 if matches!(key.code, KeyCode::Char('y' | 'Y')) {
-                    self.start_remove(image);
+                    self.start_remove(target);
                 }
             }
             // Keys are ignored until the removal is over.
@@ -282,44 +350,63 @@ impl DockerTab {
     }
 
     /// Asks for confirmation, or explains in the footer why the selected
-    /// image cannot be removed.
+    /// entry cannot be removed. Build cache records are not removed here.
     fn ask_remove(&mut self) {
-        let Some(image) = self.selected_image() else {
+        let Some(target) = Removable::selected_in(self, self.view) else {
             return;
         };
-        match image.removal_blocker() {
+        match target.removal_blocker() {
             Some(reason) => {
                 self.status = Some(Status::Error(format!(
-                    "Cannot remove {}: {reason}",
-                    image.label()
+                    "Cannot {} {}: {reason}",
+                    target.verb(),
+                    target.label()
                 )));
             }
-            None => {
-                self.overlay = Some(DockerOverlay::ConfirmRemove {
-                    image: image.clone(),
-                });
-            }
+            None => self.overlay = Some(DockerOverlay::ConfirmRemove(target)),
         }
     }
 
-    fn start_remove(&mut self, image: Image) {
+    fn start_remove(&mut self, target: Removable) {
         let (tx, rx) = mpsc::channel();
-        let id = image.id.clone();
+        let job_target = target.clone();
         let spawned = thread::Builder::new()
             .name("docker-rm".into())
             .spawn(move || {
-                let _ = tx.send(docker::remove_image(&id));
+                let _ = tx.send(job_target.remove());
             });
         match spawned {
             Ok(_) => {
                 self.overlay = Some(DockerOverlay::Removing(RemoveJob {
-                    image,
+                    target,
                     started: Instant::now(),
                     rx,
                 }));
             }
-            Err(e) => self.status = Some(Status::Error(format!("Cannot remove the image: {e}"))),
+            Err(e) => {
+                let verb = target.verb();
+                self.status = Some(Status::Error(format!("Cannot {verb} it: {e}")));
+            }
         }
+    }
+
+    /// Drops a removed entry from its list at once, without waiting for the
+    /// next read: the entry below slides into the selected row.
+    fn forget(&mut self, target: &Removable) {
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        match target {
+            Removable::Image(image) => snapshot.images.retain(|i| i.id != image.id),
+            Removable::Container(container) => {
+                snapshot.containers.retain(|c| c.id != container.id);
+            }
+            Removable::Volume(volume) => snapshot.volumes.retain(|v| v.name != volume.name),
+        }
+        let view = target.view();
+        let len = self.len(view);
+        let cursor = self.cursor_mut(view);
+        cursor.select(cursor.selected, len);
     }
 
     /// Applies the result of a finished removal, if any.
@@ -335,23 +422,19 @@ impl DockerTab {
         let Some(DockerOverlay::Removing(job)) = self.overlay.take() else {
             return;
         };
-        let label = job.image.label();
+        let label = job.target.label();
         match result {
             Ok(()) => {
-                // Drop it at once; the next image slides into the selected row.
-                if let Some(snapshot) = &mut self.snapshot {
-                    snapshot.images.retain(|image| image.id != job.image.id);
-                }
-                let len = self.images().len();
-                self.images.select(self.images.selected, len);
-                self.status = Some(Status::Info(format!("Removed {label}")));
+                self.forget(&job.target);
+                self.status = Some(Status::Info(format!("{} {label}", job.target.done())));
             }
             Err(e) => {
-                let reason = e.lines().next().unwrap_or_default();
-                self.status = Some(Status::Error(format!("Could not remove {label}: {reason}")));
+                let (verb, reason) = (job.target.verb(), e.lines().next().unwrap_or_default());
+                self.status = Some(Status::Error(format!("Could not {verb} {label}: {reason}")));
             }
         }
-        // Docker's totals change, and a failure may have removed some tags.
+        // Totals and the other lists change: an image or a volume may now be
+        // unused. A failed image removal may still have removed some tags.
         self.refresh();
     }
 }
@@ -359,6 +442,62 @@ impl DockerTab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn container(id: &str, state: &str) -> Container {
+        Container {
+            id: id.into(),
+            name: format!("c-{id}"),
+            state: state.into(),
+            ..Container::default()
+        }
+    }
+
+    #[test]
+    fn removal_targets_follow_the_view() {
+        let mut tab = DockerTab {
+            snapshot: Some(Snapshot {
+                containers: vec![container("a", "running"), container("b", "exited")],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        assert!(Removable::selected_in(&tab, DockerView::BuildCache).is_none());
+        assert!(
+            Removable::selected_in(&tab, DockerView::Images).is_none(),
+            "no images"
+        );
+
+        // The running container is refused, with the reason in the footer.
+        tab.view = DockerView::Containers;
+        tab.ask_remove();
+        assert!(tab.overlay.is_none());
+        assert!(
+            matches!(&tab.status, Some(Status::Error(e)) if e.contains("c-a") && e.contains("stop it first"))
+        );
+
+        tab.containers.selected = 1;
+        tab.ask_remove();
+        assert!(
+            matches!(&tab.overlay, Some(DockerOverlay::ConfirmRemove(Removable::Container(c))) if c.id == "b")
+        );
+    }
+
+    #[test]
+    fn forgetting_an_entry_keeps_the_selection_in_range() {
+        let mut tab = DockerTab {
+            snapshot: Some(Snapshot {
+                containers: vec![container("a", "exited"), container("b", "exited")],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        tab.containers.selected = 1;
+        let target = Removable::Container(container("b", "exited"));
+        tab.forget(&target);
+        assert_eq!(tab.len(DockerView::Containers), 1);
+        assert_eq!(tab.containers.selected, 0);
+        assert_eq!(target.label(), "c-b");
+    }
 
     #[test]
     fn views_cycle_both_ways() {

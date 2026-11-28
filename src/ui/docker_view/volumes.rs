@@ -13,6 +13,7 @@ use super::{
 use crate::app::DockerTab;
 use crate::docker::{Volume, VolumeStatus, short_id};
 use crate::format::human_count;
+use crate::ui::{confirm_hint, truncate_left};
 
 const COLUMNS: [Column; 5] = [
     column("Volume", Constraint::Fill(1)),
@@ -92,6 +93,41 @@ fn name_line(volume: &Volume) -> Line<'static> {
     }
 }
 
+/// The deletion confirmation: unlike images, a volume's data cannot be
+/// pulled again, so the dialog says so.
+pub(super) fn confirm_lines(volume: &Volume, text_width: usize) -> Vec<Line<'static>> {
+    let mut facts = vec![
+        volume.driver.clone(),
+        match volume.size {
+            Some(bytes) => format!("about {}", size_text(Some(bytes))),
+            None => "size unknown".to_owned(),
+        },
+    ];
+    if !volume.labels.is_empty() {
+        facts.push(volume.labels.clone());
+    }
+    let name = if volume.is_anonymous() {
+        Line::from(vec![
+            Span::raw(volume.label().to_owned()),
+            Span::raw(" (anonymous)").dim(),
+        ])
+    } else {
+        Line::from(truncate_left(&volume.name, text_width))
+    };
+    vec![
+        Line::from("Delete this volume and its data?").bold(),
+        Line::default(),
+        name,
+        Line::from(facts.join(" · ")).dim(),
+        Line::default(),
+        Line::from("The data is deleted for good: volumes have no trash.")
+            .red()
+            .bold(),
+        Line::default(),
+        confirm_hint("delete"),
+    ]
+}
+
 fn detail_lines(volume: &Volume) -> Vec<Line<'static>> {
     let status = volume.status();
     let size = match volume.size {
@@ -107,6 +143,12 @@ fn detail_lines(volume: &Volume) -> Vec<Line<'static>> {
             vec![
                 status_span(status.label(), color(status)).bold(),
                 Span::raw(format!("  {}", volume.explanation())),
+                Span::raw(if volume.removal_blocker().is_none() {
+                    "  Press d to delete it."
+                } else {
+                    ""
+                })
+                .dim(),
             ],
         ),
         field(
@@ -153,6 +195,34 @@ mod tests {
             ..Volume::default()
         };
         assert_eq!(text(&name_line(&named)), "appdata");
+    }
+
+    #[test]
+    fn confirmation_warns_that_data_is_lost() {
+        let volume = Volume {
+            name: "appdata".into(),
+            driver: "local".into(),
+            size: Some(15_000_000),
+            labels: "com.docker.compose.project=shop".into(),
+            ..Volume::default()
+        };
+        let lines: Vec<String> = confirm_lines(&volume, 70).iter().map(text).collect();
+        assert_eq!(lines[0], "Delete this volume and its data?");
+        assert_eq!(lines[2], "appdata");
+        assert_eq!(
+            lines[3],
+            "local · about 15.0 MB · com.docker.compose.project=shop"
+        );
+        assert!(lines[5].contains("deleted for good"));
+        assert!(lines[7].contains("delete"));
+
+        let anonymous = Volume {
+            name: "d".repeat(64),
+            ..Volume::default()
+        };
+        let lines: Vec<String> = confirm_lines(&anonymous, 70).iter().map(text).collect();
+        assert_eq!(lines[2], "dddddddddddd (anonymous)");
+        assert!(lines[3].ends_with("size unknown"));
     }
 
     #[test]

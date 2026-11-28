@@ -28,10 +28,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Padding, Paragraph, Row, Table, TableState, Wrap};
 
 use super::{
-    centered, confirm_hint, dialog_text_width, key_hints, layout_hitboxes, render_dialog,
-    rows_below_header, scroll_into_view, spinner, status_line, truncate_left,
+    centered, dialog_text_width, key_hints, layout_hitboxes, render_dialog, rows_below_header,
+    scroll_into_view, spinner, status_line, truncate_left,
 };
-use crate::app::{DockerOverlay, DockerTab, DockerView, ListCursor};
+use crate::app::{DockerOverlay, DockerTab, DockerView, ListCursor, Removable};
 use crate::docker::{Container, parse_rfc3339};
 use crate::format::{human_age, human_count, human_size_decimal};
 
@@ -339,8 +339,10 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
         }
         _ => {
             let mut keys = vec![("↑↓", "move"), ("←→", "view")];
-            if tab.view == DockerView::Images {
-                keys.push(("d", "remove"));
+            match tab.view {
+                DockerView::Images | DockerView::Containers => keys.push(("d", "remove")),
+                DockerView::Volumes => keys.push(("d", "delete")),
+                DockerView::BuildCache => {}
             }
             keys.extend([("r", "refresh"), ("⇥", "disk"), ("q", "quit")]);
             key_hints(&keys)
@@ -349,62 +351,40 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
     frame.render_widget(line, area);
 }
 
-/// Most tags listed in the removal dialog.
-const DIALOG_TAGS: usize = 3;
+/// Dialog title and the progress message, for each kind of removal.
+fn removal_words(target: &Removable) -> (&'static str, &'static str) {
+    match target {
+        Removable::Image(_) => ("Remove image", "Removing the image…"),
+        Removable::Container(_) => ("Remove container", "Removing the container…"),
+        Removable::Volume(_) => ("Delete volume", "Deleting the volume…"),
+    }
+}
 
 fn render_overlay(frame: &mut Frame, tab: &DockerTab) {
     let Some(overlay) = &tab.overlay else {
         return;
     };
     let text_width = dialog_text_width(frame.area());
-    let lines = match overlay {
-        DockerOverlay::ConfirmRemove { image } => {
-            let mut lines = vec![
-                Line::from(if image.tags.len() > 1 {
-                    format!("Remove this image and its {} tags?", image.tags.len())
-                } else {
-                    "Remove this image?".to_owned()
-                })
-                .bold(),
-                Line::default(),
-            ];
-            if image.tags.is_empty() {
-                lines.push(Line::from("<none> (untagged)"));
-            }
-            for tag in image.tags.iter().take(DIALOG_TAGS) {
-                lines.push(Line::from(truncate_left(tag, text_width)));
-            }
-            if image.tags.len() > DIALOG_TAGS {
-                lines
-                    .push(Line::from(format!("and {} more", image.tags.len() - DIALOG_TAGS)).dim());
-            }
-            lines.extend([
-                Line::from(format!(
-                    "{} · {} · {}",
-                    image.short_id(),
-                    human_size_decimal(image.size),
-                    image.status().label()
-                ))
-                .dim(),
-                Line::default(),
-                Line::from("Layers shared with other images stay on disk.").dim(),
-                Line::from("To get it back, pull or build it again.").dim(),
-                Line::default(),
-                confirm_hint("remove"),
-            ]);
-            lines
+    let (title, lines) = match overlay {
+        DockerOverlay::ConfirmRemove(target) => {
+            let lines = match target {
+                Removable::Image(image) => images::confirm_lines(image, text_width),
+                Removable::Container(container) => containers::confirm_lines(container, text_width),
+                Removable::Volume(volume) => volumes::confirm_lines(volume, text_width),
+            };
+            (removal_words(target).0, lines)
         }
-        DockerOverlay::Removing(job) => vec![
-            Line::from(format!(
-                "{} Removing the image…",
-                spinner(job.started.elapsed())
-            ))
-            .bold(),
-            Line::default(),
-            Line::from(truncate_left(job.image.label(), text_width)),
-        ],
+        DockerOverlay::Removing(job) => {
+            let (title, progress) = removal_words(&job.target);
+            let lines = vec![
+                Line::from(format!("{} {progress}", spinner(job.started.elapsed()))).bold(),
+                Line::default(),
+                Line::from(truncate_left(&job.target.label(), text_width)),
+            ];
+            (title, lines)
+        }
     };
-    render_dialog(frame, "Remove image", lines);
+    render_dialog(frame, title, lines);
 }
 
 #[cfg(test)]

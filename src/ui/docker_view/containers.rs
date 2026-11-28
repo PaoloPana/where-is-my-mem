@@ -11,8 +11,9 @@ use super::{
     right, status_span, unix_now,
 };
 use crate::app::DockerTab;
-use crate::docker::{Container, Mount, parse_rfc3339, short_id};
+use crate::docker::{Container, Mount, is_anonymous_name, parse_rfc3339, short_id};
 use crate::format::{human_count, human_duration, human_size_decimal};
+use crate::ui::{confirm_hint, truncate_left};
 
 const COLUMNS: [Column; 6] = [
     column("Container", Constraint::Fill(1)),
@@ -150,6 +151,12 @@ fn detail_lines(container: &Container) -> Vec<Line<'static>> {
                     _ => String::new(),
                 }),
                 Span::raw(format!("  {explanation}")),
+                Span::raw(if container.removal_blocker().is_none() {
+                    "  Press d to remove it."
+                } else {
+                    ""
+                })
+                .dim(),
             ],
         ),
         field("Name", vec![Span::raw(container.name.clone())]),
@@ -177,11 +184,44 @@ fn detail_lines(container: &Container) -> Vec<Line<'static>> {
     ]
 }
 
+/// The removal confirmation.
+pub(super) fn confirm_lines(container: &Container, text_width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from("Remove this container?").bold(),
+        Line::default(),
+        Line::from(truncate_left(&container.name, text_width)),
+        Line::from(format!(
+            "{} · {} · {} in its writable layer",
+            container.image,
+            container.state,
+            human_size_decimal(container.size_rw)
+        ))
+        .dim(),
+        Line::default(),
+        Line::from("The files it added or changed are deleted with it.").dim(),
+    ];
+    let volumes: Vec<String> = container
+        .volumes()
+        .map(|name| {
+            if is_anonymous_name(name) {
+                format!("{} (anonymous)", short_id(name))
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect();
+    if !volumes.is_empty() {
+        lines.push(Line::from(format!("Its volumes stay: {}.", volumes.join(", "))).dim());
+    }
+    lines.extend([Line::default(), confirm_hint("remove")]);
+    lines
+}
+
 /// `appdata → /data`, with anonymous volume names shortened, or
 /// `/host/path → /path (bind)` for other mounts.
 fn mount_label(mount: &Mount) -> String {
     match (mount.kind.as_str(), &mount.name) {
-        ("volume", Some(name)) if name.len() == 64 => {
+        ("volume", Some(name)) if is_anonymous_name(name) => {
             format!("{}… → {}", short_id(name), mount.destination)
         }
         ("volume", Some(name)) => format!("{name} → {}", mount.destination),
@@ -221,6 +261,40 @@ mod tests {
         let mut never_finished = container("exited");
         never_finished.finished = None;
         assert_eq!(since(&never_finished, now), "exited (137)");
+    }
+
+    #[test]
+    fn confirmation_says_what_stays() {
+        let mut c = container("exited");
+        c.image = "tools:dev".into();
+        c.size_rw = 5_000_000;
+        c.mounts = vec![
+            Mount {
+                kind: "volume".into(),
+                name: Some("appdata".into()),
+                ..Mount::default()
+            },
+            Mount {
+                kind: "volume".into(),
+                name: Some("a".repeat(64)),
+                ..Mount::default()
+            },
+        ];
+        let lines: Vec<String> = confirm_lines(&c, 70).iter().map(text).collect();
+        assert_eq!(lines[0], "Remove this container?");
+        assert_eq!(
+            lines[3],
+            "tools:dev · exited · 5.0 MB in its writable layer"
+        );
+        assert_eq!(
+            lines[6],
+            "Its volumes stay: appdata, aaaaaaaaaaaa (anonymous)."
+        );
+        assert!(lines.last().unwrap().contains("remove"));
+
+        c.mounts.clear();
+        let lines: Vec<String> = confirm_lines(&c, 70).iter().map(text).collect();
+        assert!(!lines.iter().any(|l| l.contains("volumes stay")));
     }
 
     #[test]

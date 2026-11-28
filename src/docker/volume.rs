@@ -1,7 +1,7 @@
 //! Volumes, read from `docker system df --verbose`: the only CLI command
 //! that measures them.
 
-use super::{Container, Row, field, parse_human_size};
+use super::{Container, Row, field, list_containers, parse_human_size, run, short_id};
 
 #[derive(Debug, Clone, Default)]
 pub struct Volume {
@@ -48,7 +48,27 @@ impl Volume {
     /// Volumes created without a name get a 64-digit hex one, and
     /// `docker volume prune` removes them without `--all`.
     pub fn is_anonymous(&self) -> bool {
-        self.name.len() == 64 && self.name.chars().all(|c| c.is_ascii_hexdigit())
+        is_anonymous_name(&self.name)
+    }
+
+    /// The name, shortened to 12 digits for anonymous volumes.
+    pub fn label(&self) -> &str {
+        if self.is_anonymous() {
+            short_id(&self.name)
+        } else {
+            &self.name
+        }
+    }
+
+    /// Why the volume cannot be removed, if it cannot: Docker refuses while
+    /// any container mounts it, even a stopped one.
+    pub fn removal_blocker(&self) -> Option<String> {
+        (!self.containers.is_empty()).then(|| {
+            format!(
+                "mounted by {}; remove those containers first",
+                list_containers(&self.containers)
+            )
+        })
     }
 
     pub fn status(&self) -> VolumeStatus {
@@ -75,6 +95,20 @@ impl Volume {
             }
         }
     }
+}
+
+/// Whether `name` is one Docker generated for an anonymous volume: 64 hex digits.
+pub fn is_anonymous_name(name: &str) -> bool {
+    name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Deletes the volume called `name` and the data in it. Blocking: call it
+/// off the UI thread.
+///
+/// Without `--force`, Docker refuses if a container started using it since
+/// it was listed.
+pub fn remove_volume(name: &str) -> Result<(), String> {
+    run(&["volume", "rm", name]).map(|_| ())
 }
 
 /// Volumes from `docker system df --verbose`, largest first, with the
@@ -163,6 +197,22 @@ mod tests {
         assert_eq!(volumes[2].status(), VolumeStatus::Stopped);
         assert_eq!(volumes[3].size, None);
         assert_eq!(volumes[3].status(), VolumeStatus::Unused);
+    }
+
+    #[test]
+    fn only_unmounted_volumes_can_be_removed() {
+        let containers = [container("withvol", "created", &[ANONYMOUS, "appdata"])];
+        let volumes = from_rows(rows(), &containers);
+        let appdata = volumes.iter().find(|v| v.name == "appdata").unwrap();
+        assert_eq!(
+            appdata.removal_blocker().as_deref(),
+            Some("mounted by withvol (created); remove those containers first")
+        );
+        let orphan = volumes.iter().find(|v| v.name == "orphan").unwrap();
+        assert_eq!(orphan.removal_blocker(), None);
+        assert_eq!(orphan.label(), "orphan");
+        let anonymous = volumes.iter().find(|v| v.name == ANONYMOUS).unwrap();
+        assert_eq!(anonymous.label(), "dd0c566d2b51");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use super::{
 use crate::app::DockerTab;
 use crate::docker::{Image, ImageStatus};
 use crate::format::{human_count, human_size_decimal};
+use crate::ui::{confirm_hint, truncate_left};
 
 const COLUMNS: [Column; 6] = [
     column("Image", Constraint::Fill(1)),
@@ -127,6 +128,46 @@ fn detail_lines(image: &Image, now: i64) -> Vec<Line<'static>> {
         )
         .dim(),
     ]
+}
+
+/// Most tags listed in the removal dialog.
+const DIALOG_TAGS: usize = 3;
+
+/// The removal confirmation.
+pub(super) fn confirm_lines(image: &Image, text_width: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(if image.tags.len() > 1 {
+            format!("Remove this image and its {} tags?", image.tags.len())
+        } else {
+            "Remove this image?".to_owned()
+        })
+        .bold(),
+        Line::default(),
+    ];
+    if image.tags.is_empty() {
+        lines.push(Line::from("<none> (untagged)"));
+    }
+    for tag in image.tags.iter().take(DIALOG_TAGS) {
+        lines.push(Line::from(truncate_left(tag, text_width)));
+    }
+    if image.tags.len() > DIALOG_TAGS {
+        lines.push(Line::from(format!("and {} more", image.tags.len() - DIALOG_TAGS)).dim());
+    }
+    lines.extend([
+        Line::from(format!(
+            "{} · {} · {}",
+            image.short_id(),
+            human_size_decimal(image.size),
+            image.status().label()
+        ))
+        .dim(),
+        Line::default(),
+        Line::from("Layers shared with other images stay on disk.").dim(),
+        Line::from("To get it back, pull or build it again.").dim(),
+        Line::default(),
+        confirm_hint("remove"),
+    ]);
+    lines
 }
 
 /// First tag, plus how many more there are.

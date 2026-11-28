@@ -6,7 +6,7 @@ mod list;
 mod mouse;
 
 pub use disk::{Browser, Overlay};
-pub use docker::{DockerOverlay, DockerTab, DockerView};
+pub use docker::{DockerOverlay, DockerTab, DockerView, Removable};
 pub use list::ListCursor;
 
 use std::io;

@@ -93,7 +93,7 @@ Options:
 | `d` / `Delete`         | Move the selection to the trash (asks for confirmation) |
 | **Docker tab**         |                                                         |
 | `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
-| `d` / `Delete`         | Remove the selected image (asks for confirmation)       |
+| `d` / `Delete`         | Remove the selected image or stopped container, or delete the selected unused volume (asks for confirmation) |
 | `r`                    | Read everything from Docker again                       |
 
 | Mouse                          | Action                                         |
@@ -150,12 +150,21 @@ Sizes use decimal units (MB, GB) like the Docker CLI, so they can be compared wi
 output. Images and containers are measured exactly; volumes and build cache are only
 measured by `docker system df`, which rounds them to a few digits.
 
-**Removing an image** (`d`) works on `unused` and `dangling` images. For an image that
-containers still use, even stopped ones, the footer names those containers instead:
-remove them first, since their data would be lost. The dialog lists the tags that go
-with the image; only `y` confirms. The removal never uses `--force`, so Docker itself
-still refuses if a container started using the image in the meantime, and the reason is
-shown. Afterwards the list is read again, as Docker's totals change.
+**Removing** (`d`) asks for confirmation first; only `y` confirms, and dialogs ignore
+the mouse. What can go, and what the footer says instead when something cannot:
+
+| View       | Removable                        | Otherwise                                        |
+|------------|----------------------------------|--------------------------------------------------|
+| Images     | `unused` and `dangling` images, with all their tags | names the containers using it: remove them first |
+| Containers | stopped ones (exited, created)   | it is running: stop it first                     |
+| Volumes    | `unused` ones, and their data    | names the containers mounting it: remove them first |
+
+The dialog says what goes and what stays: an image's shared layers stay, a container's
+volumes stay (they then show up as unused in Volumes), and a volume's data is deleted
+for good, since volumes have no trash. Nothing is removed with `--force`, so Docker
+itself still refuses if the state changed after the list was read (a container started,
+or started using the volume), and the reason is shown. Afterwards everything is read
+again, as Docker's totals and the other lists change.
 
 ## How it works
 
@@ -216,6 +225,8 @@ src/
   To remove an image, its tags are read again and passed to `docker image rm` (by ID
   for untagged images): removing by ID fails while an image has several tags, and
   reading them again leaves alone a tag moved to another image since the list was shown.
+  Containers are removed by ID with `docker container rm`, without `--volumes`, and
+  volumes by name with `docker volume rm`.
 
 ## Development
 
@@ -233,7 +244,8 @@ cargo clippy --all-targets
 - [x] Docker tab: images by size and status
 - [x] Docker tab: remove the selected image, with confirmation
 - [x] Docker tab: containers, volumes and build cache
-- [ ] Docker tab: remove stopped containers and unused volumes, prune the build cache
+- [x] Docker tab: remove stopped containers and unused volumes
+- [ ] Docker tab: prune the build cache
 - [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder

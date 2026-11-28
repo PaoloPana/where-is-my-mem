@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use super::{Container, inspect, run, short_id, unique_lines};
+use super::{Container, inspect, list_containers, run, short_id, unique_lines};
 
 #[derive(Debug, Clone)]
 pub struct Image {
@@ -99,22 +99,12 @@ impl Image {
     /// Why the image cannot be removed, if it cannot: Docker refuses while
     /// containers use it, and removing containers could lose their data.
     pub fn removal_blocker(&self) -> Option<String> {
-        const SHOWN: usize = 3;
-        if self.containers.is_empty() {
-            return None;
-        }
-        let mut list = self
-            .containers
-            .iter()
-            .take(SHOWN)
-            .map(|c| format!("{} ({})", c.name, c.state))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let more = self.containers.len().saturating_sub(SHOWN);
-        if more > 0 {
-            list.push_str(&format!(" and {more} more"));
-        }
-        Some(format!("used by {list}; remove those containers first"))
+        (!self.containers.is_empty()).then(|| {
+            format!(
+                "used by {}; remove those containers first",
+                list_containers(&self.containers)
+            )
+        })
     }
 }
 

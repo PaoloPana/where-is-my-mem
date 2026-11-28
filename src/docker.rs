@@ -16,9 +16,9 @@ mod image;
 mod volume;
 
 pub use build_cache::{CacheRecord, CacheStatus};
-pub use container::{Container, Mount};
+pub use container::{Container, Mount, remove_container};
 pub use image::{Image, ImageStatus, remove_image};
-pub use volume::{Volume, VolumeStatus};
+pub use volume::{Volume, VolumeStatus, is_anonymous_name, remove_volume};
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -222,6 +222,23 @@ fn unique_lines(text: &str) -> Vec<String> {
         .filter(|line| !line.is_empty() && seen.insert(*line))
         .map(str::to_owned)
         .collect()
+}
+
+/// "api (running), web (exited) and 2 more": the containers behind a
+/// refusal, for a one-line message.
+fn list_containers(containers: &[Container]) -> String {
+    const SHOWN: usize = 3;
+    let mut list = containers
+        .iter()
+        .take(SHOWN)
+        .map(|c| format!("{} ({})", c.name, c.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = containers.len().saturating_sub(SHOWN);
+    if more > 0 {
+        list.push_str(&format!(" and {more} more"));
+    }
+    list
 }
 
 /// The first 12 hex digits of an ID, as the Docker CLI shows them.
