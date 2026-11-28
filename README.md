@@ -9,8 +9,8 @@ The **Disk** tab scans a directory in parallel, then shows:
 - a **treemap** of the current folder: every file is a rectangle proportional to its size,
   coloured by extension.
 
-When Docker is installed, the **Docker** tab lists the images by size, with what uses
-each one, to see at a glance what can be cleaned up.
+When Docker is installed, the **Docker** tab lists images, containers, volumes and
+build cache by size, with what uses each one, to see at a glance what can be cleaned up.
 
 ## Building
 
@@ -92,12 +92,14 @@ Options:
 | `a`                    | Toggle disk usage / apparent size                       |
 | `d` / `Delete`         | Move the selection to the trash (asks for confirmation) |
 | **Docker tab**         |                                                         |
+| `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
 | `d` / `Delete`         | Remove the selected image (asks for confirmation)       |
-| `r`                    | Read the images from Docker again                       |
+| `r`                    | Read everything from Docker again                       |
 
 | Mouse                          | Action                                         |
 |--------------------------------|------------------------------------------------|
 | Click a tab                    | Switch to it                                   |
+| Click a view in the Docker tab | Show it (names in the table's title)           |
 | Click a row                    | Select it                                      |
 | Wheel over a list or treemap   | Move the selection                             |
 | **Disk tab**                   |                                                |
@@ -113,17 +115,14 @@ The treemap uses 24-bit colours; most modern terminals support them.
 
 ### Docker tab
 
-The tab appears only when a `docker` executable is on the `PATH`. Images are read the
+The tab appears only when a `docker` executable is on the `PATH`. Everything is read the
 first time the tab is opened, and again with `r`; the disk scan keeps running meanwhile.
+The tab has four views, each sorted by size, with details on the selected entry below
+and Docker's own totals for the view (from `docker system df`) at the top.
 
-| Column     | Meaning                                                                 |
-|------------|-------------------------------------------------------------------------|
-| Image      | First tag, `+N` when there are more; `<none>` for untagged images        |
-| ID         | Short image ID, as in `docker image ls`                                  |
-| Created    | When the image was built                                                 |
-| Size       | Size of the image, layers shared with other images included             |
-| Containers | How many containers use it, and how many of them are running            |
-| Status     | See below                                                                |
+**Images**: tags (`+N` when there are more), short ID, age, size, the containers that
+use the image, and its status. Sizes include layers shared with other images, so their
+sum is larger than the total at the top, which counts them once.
 
 | Status     | Meaning                                                              |
 |------------|----------------------------------------------------------------------|
@@ -132,11 +131,24 @@ first time the tab is opened, and again with `r`; the disk scan keeps running me
 | `unused`   | Tagged, no container uses it: `docker image prune -a` removes it      |
 | `dangling` | Untagged, no container uses it: `docker image prune` removes it       |
 
-The panel below the table shows the selected image's tags, full ID, exact size and the
-names and states of its containers. The header shows Docker's own totals from
-`docker system df`, where shared layers are counted once, so they are smaller than the
-sum of the Size column. Sizes use decimal units (MB, GB) like the Docker CLI, so they
-can be compared with `docker image ls`.
+**Containers**: name, image, state, what `docker ps` would say ("up 2 hours",
+"exited (0) 3 days ago"), the size of the writable layer (the files the container added
+or changed) and how many volumes it mounts. The details add the size including the image
+and every mount.
+
+**Volumes**: name (anonymous ones shortened), driver, the containers that mount it, size
+and status: `in use` (a running container mounts it), `stopped` (only stopped ones do)
+or `unused`. An unused anonymous volume goes with `docker volume prune`; a named one
+needs `docker volume prune --all`. The details add the mountpoint and the labels, which
+tell for instance which Compose project created the volume.
+
+**Build cache**: the build step that produced each record, its type, when it was last
+used and how often, size and status: `in use` (by a running build), `shared` (also part
+of an image, so pruning frees nothing while that image exists) or `reclaimable`.
+
+Sizes use decimal units (MB, GB) like the Docker CLI, so they can be compared with its
+output. Images and containers are measured exactly; volumes and build cache are only
+measured by `docker system df`, which rounds them to a few digits.
 
 **Removing an image** (`d`) works on `unused` and `dangling` images. For an image that
 containers still use, even stopped ones, the footer names those containers instead:
@@ -153,18 +165,25 @@ src/
 ├── app/
 │   ├── mod.rs           app state, tabs, event loop, disk scan in the background
 │   ├── disk.rs          disk tab: navigation, size modes, move to trash
-│   ├── docker.rs        Docker tab: background loading, selection
+│   ├── docker.rs        Docker tab: views, background loading, image removal
+│   ├── list.rs          selection and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → recursive ScanNode tree
 ├── tree.rs              arena tree (Vec<Node> + NodeId), sorting, paths
 ├── extensions.rs        per-extension stats and colour assignment
 ├── treemap.rs           squarified treemap layout, pure geometry
-├── docker.rs            reads images and containers through the docker CLI
+├── docker.rs            runs the docker CLI, reads everything, parses its formats
+├── docker/
+│   ├── image.rs         images, their status, removal
+│   ├── container.rs     containers, with sizes and mounts
+│   ├── volume.rs        volumes and who mounts them
+│   └── build_cache.rs   build cache records
 ├── format.rs            human-readable sizes, counts and ages
 └── ui/
     ├── mod.rs           tab bar, disk tab layout, dialogs, shared helpers
     ├── treemap_view.rs  paints the treemap with half-block "pixels"
-    └── docker_view.rs   Docker tab: images table and details
+    ├── docker_view.rs   Docker tab: views bar, shared table and details, dialog
+    └── docker_view/     one file per view: images, containers, volumes, build cache
 ```
 
 - **Scanning** runs on a background thread with a dedicated rayon pool: each folder is
@@ -191,6 +210,9 @@ src/
   `docker image inspect`, which reports bytes; containers are inspected to learn which
   image each one uses and its state. Dangling images are requested explicitly with
   `--filter dangling=true`, because since Docker 29 `docker image ls` hides them.
+  Containers are read with `docker container inspect --size`, which adds the sizes in
+  bytes. Volumes and build cache come from `docker system df --verbose`, the only
+  command that measures them; containers' mounts tell which ones use each volume.
   To remove an image, its tags are read again and passed to `docker image rm` (by ID
   for untagged images): removing by ID fails while an image has several tags, and
   reading them again leaves alone a tag moved to another image since the list was shown.
@@ -210,7 +232,8 @@ cargo clippy --all-targets
 - [x] Move the selection to the trash, with confirmation
 - [x] Docker tab: images by size and status
 - [x] Docker tab: remove the selected image, with confirmation
-- [ ] Docker tab: containers, volumes and build cache
+- [x] Docker tab: containers, volumes and build cache
+- [ ] Docker tab: remove stopped containers and unused volumes, prune the build cache
 - [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder

@@ -1,5 +1,6 @@
-//! The Docker tab: images listed by size, loaded in the background, and
-//! removed after confirmation.
+//! The Docker tab: images, containers, volumes and build cache, each listed
+//! by size, loaded in the background; images can be removed after
+//! confirmation.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -9,24 +10,60 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use ratatui::layout::{Position, Rect};
 
 use super::Status;
-use super::mouse::{WHEEL_STEP, row_at};
-use crate::docker::{self, Image, Snapshot};
+use super::list::ListCursor;
+use crate::docker::{self, CacheRecord, Container, Image, Snapshot, Volume};
+
+/// The lists of the Docker tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DockerView {
+    #[default]
+    Images,
+    Containers,
+    Volumes,
+    BuildCache,
+}
+
+impl DockerView {
+    pub const ALL: [DockerView; 4] = [
+        DockerView::Images,
+        DockerView::Containers,
+        DockerView::Volumes,
+        DockerView::BuildCache,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DockerView::Images => "Images",
+            DockerView::Containers => "Containers",
+            DockerView::Volumes => "Volumes",
+            DockerView::BuildCache => "Build cache",
+        }
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    fn shifted(self, by: isize) -> Self {
+        let len = Self::ALL.len() as isize;
+        Self::ALL[(self.index() as isize + by).rem_euclid(len) as usize]
+    }
+}
 
 #[derive(Default)]
 pub struct DockerTab {
+    pub view: DockerView,
     /// Last successful read, kept on screen while refreshing.
     pub snapshot: Option<Snapshot>,
     /// Why the last read failed, if it did.
     pub error: Option<String>,
     pub loading: Option<LoadJob>,
-    /// Index of the selected image.
-    pub selected: usize,
-    /// First visible row of the table; kept up to date by the renderer.
-    pub list_offset: usize,
-    /// Number of visible rows in the table, as of the last render.
-    pub list_height: usize,
-    /// Where the table rows were last drawn; kept up to date by the renderer.
-    pub rows_area: Rect,
+    pub images: ListCursor,
+    pub containers: ListCursor,
+    pub volumes: ListCursor,
+    pub build_cache: ListCursor,
+    /// Where each view's name was last drawn; kept up to date by the renderer.
+    pub view_hitboxes: Vec<(Rect, DockerView)>,
     /// Dialog shown on top of the tab; it receives all keys while open.
     pub overlay: Option<DockerOverlay>,
     /// Outcome of the last action, shown in the footer until the next key.
@@ -34,6 +71,13 @@ pub struct DockerTab {
     /// A refresh was asked for while another was running: the running one
     /// may predate a change, so read again once it is done.
     reload_queued: bool,
+}
+
+/// `docker` commands running on a background thread: with many objects,
+/// large volumes or a remote daemon, they can take a while.
+pub struct LoadJob {
+    pub started: Instant,
+    rx: Receiver<Result<Snapshot, String>>,
 }
 
 pub enum DockerOverlay {
@@ -49,15 +93,8 @@ pub struct RemoveJob {
     rx: Receiver<Result<(), String>>,
 }
 
-/// `docker` commands running on a background thread: with many images and
-/// containers, or a remote daemon, they can take a while.
-pub struct LoadJob {
-    pub started: Instant,
-    rx: Receiver<Result<Snapshot, String>>,
-}
-
 impl DockerTab {
-    /// Called when the tab is shown: loads the images the first time.
+    /// Called when the tab is shown: loads everything the first time.
     pub(super) fn on_enter(&mut self) {
         if self.snapshot.is_none() {
             self.refresh();
@@ -102,13 +139,19 @@ impl DockerTab {
         self.loading = None;
         match result {
             Ok(snapshot) => {
-                // Keep the same image selected across refreshes.
-                let selected_id = self.selected_image().map(|image| image.id.clone());
+                // Keep the same entries selected across refreshes.
+                let selected: Vec<_> = DockerView::ALL
+                    .iter()
+                    .map(|&view| self.key_at(view, self.cursor(view).selected))
+                    .collect();
                 self.snapshot = Some(snapshot);
                 self.error = None;
-                self.selected = selected_id
-                    .and_then(|id| self.images().iter().position(|image| image.id == id))
-                    .unwrap_or(0);
+                for (view, key) in DockerView::ALL.into_iter().zip(selected) {
+                    let index = key
+                        .and_then(|key| self.position_of(view, &key))
+                        .unwrap_or(0);
+                    self.cursor_mut(view).selected = index;
+                }
             }
             Err(e) => self.error = Some(e),
         }
@@ -126,24 +169,102 @@ impl DockerTab {
         self.snapshot.as_ref().map_or(&[], |s| &s.images)
     }
 
+    pub fn containers(&self) -> &[Container] {
+        self.snapshot.as_ref().map_or(&[], |s| &s.containers)
+    }
+
+    pub fn volumes(&self) -> &[Volume] {
+        self.snapshot.as_ref().map_or(&[], |s| &s.volumes)
+    }
+
+    pub fn build_cache(&self) -> &[CacheRecord] {
+        self.snapshot.as_ref().map_or(&[], |s| &s.build_cache)
+    }
+
     pub fn selected_image(&self) -> Option<&Image> {
-        self.images().get(self.selected)
+        self.images().get(self.images.selected)
+    }
+
+    pub fn cursor(&self, view: DockerView) -> &ListCursor {
+        match view {
+            DockerView::Images => &self.images,
+            DockerView::Containers => &self.containers,
+            DockerView::Volumes => &self.volumes,
+            DockerView::BuildCache => &self.build_cache,
+        }
+    }
+
+    pub fn cursor_mut(&mut self, view: DockerView) -> &mut ListCursor {
+        match view {
+            DockerView::Images => &mut self.images,
+            DockerView::Containers => &mut self.containers,
+            DockerView::Volumes => &mut self.volumes,
+            DockerView::BuildCache => &mut self.build_cache,
+        }
+    }
+
+    /// Number of entries in `view`.
+    pub fn len(&self, view: DockerView) -> usize {
+        match view {
+            DockerView::Images => self.images().len(),
+            DockerView::Containers => self.containers().len(),
+            DockerView::Volumes => self.volumes().len(),
+            DockerView::BuildCache => self.build_cache().len(),
+        }
+    }
+
+    /// What identifies entry `index` of `view` across refreshes.
+    fn key_at(&self, view: DockerView, index: usize) -> Option<String> {
+        match view {
+            DockerView::Images => self.images().get(index).map(|i| i.id.clone()),
+            DockerView::Containers => self.containers().get(index).map(|c| c.id.clone()),
+            DockerView::Volumes => self.volumes().get(index).map(|v| v.name.clone()),
+            DockerView::BuildCache => self.build_cache().get(index).map(|r| r.id.clone()),
+        }
+    }
+
+    fn position_of(&self, view: DockerView, key: &str) -> Option<usize> {
+        match view {
+            DockerView::Images => self.images().iter().position(|i| i.id == key),
+            DockerView::Containers => self.containers().iter().position(|c| c.id == key),
+            DockerView::Volumes => self.volumes().iter().position(|v| v.name == key),
+            DockerView::BuildCache => self.build_cache().iter().position(|r| r.id == key),
+        }
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
         self.status = None;
-        let page = self.list_height.max(1);
+        let (view, len) = (self.view, self.len(self.view));
+        if self.cursor_mut(view).handle_key(key.code, len) {
+            return;
+        }
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => self.select(self.selected.saturating_add(1)),
-            KeyCode::PageUp => self.select(self.selected.saturating_sub(page)),
-            KeyCode::PageDown => self.select(self.selected.saturating_add(page)),
-            KeyCode::Home | KeyCode::Char('g') => self.select(0),
-            KeyCode::End | KeyCode::Char('G') => self.select(usize::MAX),
+            KeyCode::Right | KeyCode::Char('l') => self.view = self.view.shifted(1),
+            KeyCode::Left | KeyCode::Char('h') => self.view = self.view.shifted(-1),
             KeyCode::Char('r') => self.refresh(),
-            KeyCode::Char('d') | KeyCode::Delete => self.ask_remove(),
+            KeyCode::Char('d') | KeyCode::Delete if view == DockerView::Images => {
+                self.ask_remove();
+            }
             _ => {}
         }
+    }
+
+    /// A click on a view's name shows it; otherwise the wheel scrolls and a
+    /// click selects in the current list.
+    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            let pos = Position::new(mouse.column, mouse.row);
+            if let Some(&(_, view)) = self
+                .view_hitboxes
+                .iter()
+                .find(|(area, _)| area.contains(pos))
+            {
+                self.view = view;
+                return;
+            }
+        }
+        let (view, len) = (self.view, self.len(self.view));
+        self.cursor_mut(view).handle_mouse(mouse, len);
     }
 
     pub(super) fn handle_overlay_key(&mut self, key: KeyEvent) {
@@ -221,7 +342,8 @@ impl DockerTab {
                 if let Some(snapshot) = &mut self.snapshot {
                     snapshot.images.retain(|image| image.id != job.image.id);
                 }
-                self.select(self.selected);
+                let len = self.images().len();
+                self.images.select(self.images.selected, len);
                 self.status = Some(Status::Info(format!("Removed {label}")));
             }
             Err(e) => {
@@ -232,27 +354,41 @@ impl DockerTab {
         // Docker's totals change, and a failure may have removed some tags.
         self.refresh();
     }
+}
 
-    /// Wheel scrolls the table, a click selects an image.
-    pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
-        let pos = Position::new(mouse.column, mouse.row);
-        if !self.rows_area.contains(pos) {
-            return;
-        }
-        match mouse.kind {
-            MouseEventKind::ScrollDown => self.select(self.selected.saturating_add(WHEEL_STEP)),
-            MouseEventKind::ScrollUp => self.select(self.selected.saturating_sub(WHEEL_STEP)),
-            MouseEventKind::Down(MouseButton::Left) => {
-                let len = self.images().len();
-                if let Some(index) = row_at(self.rows_area, self.list_offset, len, pos) {
-                    self.selected = index;
-                }
-            }
-            _ => {}
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_cycle_both_ways() {
+        assert_eq!(DockerView::Images.shifted(1), DockerView::Containers);
+        assert_eq!(DockerView::BuildCache.shifted(1), DockerView::Images);
+        assert_eq!(DockerView::Images.shifted(-1), DockerView::BuildCache);
+        assert_eq!(DockerView::Volumes.shifted(-1), DockerView::Containers);
     }
 
-    fn select(&mut self, index: usize) {
-        self.selected = index.min(self.images().len().saturating_sub(1));
+    #[test]
+    fn selection_follows_entries_across_refreshes() {
+        let volume = |name: &str| Volume {
+            name: name.into(),
+            ..Volume::default()
+        };
+        let mut tab = DockerTab {
+            snapshot: Some(Snapshot {
+                volumes: vec![volume("a"), volume("b"), volume("c")],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        tab.volumes.selected = 1;
+        let key = tab.key_at(DockerView::Volumes, 1);
+        assert_eq!(key.as_deref(), Some("b"));
+
+        // "b" moved to the top after the refresh.
+        tab.snapshot.as_mut().unwrap().volumes = vec![volume("b"), volume("c")];
+        assert_eq!(tab.position_of(DockerView::Volumes, "b"), Some(0));
+        assert_eq!(tab.position_of(DockerView::Volumes, "a"), None);
+        assert_eq!(tab.len(DockerView::Volumes), 2);
     }
 }

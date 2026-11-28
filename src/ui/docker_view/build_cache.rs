@@ -1,0 +1,164 @@
+//! The build cache view.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Rect};
+use ratatui::style::{Color, Stylize};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Cell, Row};
+
+use super::{
+    Column, Listing, column, counts_line, display_date, field, render_details, render_list, right,
+    size_cell, size_text, status_span,
+};
+use crate::app::DockerTab;
+use crate::docker::{CacheRecord, CacheStatus};
+
+const COLUMNS: [Column; 6] = [
+    column("Step", Constraint::Fill(1)),
+    column("Type", Constraint::Length(16)),
+    column("Last used", Constraint::Length(18)),
+    right("Uses", Constraint::Length(5)),
+    right("Size", Constraint::Length(10)),
+    column("Status", Constraint::Length(14)),
+];
+
+fn color(status: CacheStatus) -> Color {
+    match status {
+        CacheStatus::InUse => Color::Green,
+        CacheStatus::Shared => Color::Yellow,
+        CacheStatus::Reclaimable => Color::LightBlue,
+    }
+}
+
+pub(super) fn render(
+    frame: &mut Frame,
+    table: Rect,
+    details: Rect,
+    block: Block,
+    tab: &mut DockerTab,
+) {
+    let snapshot = tab.snapshot.as_ref();
+    let records = snapshot.map_or(&[][..], |s| &s.build_cache);
+    let counts = CacheStatus::ALL.map(|s| {
+        let n = records.iter().filter(|r| r.status() == s).count();
+        (s.label(), n, color(s))
+    });
+    let empty = match snapshot.and_then(|s| s.df_error.as_deref()) {
+        Some(error) => Line::from(format!("Cannot read the build cache: {error}")).red(),
+        None => Line::from("The build cache is empty.").dim(),
+    };
+    render_list(
+        frame,
+        table,
+        block.title_bottom(counts_line(counts)),
+        &mut tab.build_cache,
+        Listing {
+            columns: &COLUMNS,
+            len: records.len(),
+            empty,
+        },
+        |range| {
+            records[range]
+                .iter()
+                .map(|record| {
+                    let status = record.status();
+                    Row::new(vec![
+                        Cell::from(step(record)),
+                        Cell::from(record.kind.clone()),
+                        Cell::from(record.last_used_since.clone()),
+                        Cell::from(Line::from(record.usage_count.to_string()).right_aligned()),
+                        size_cell(record.size),
+                        Cell::from(status_span(status.label(), color(status))),
+                    ])
+                })
+                .collect()
+        },
+    );
+    render_details(
+        frame,
+        details,
+        records.get(tab.build_cache.selected).map(detail_lines),
+    );
+}
+
+/// What produced the record, or its ID when Docker gives no description.
+fn step(record: &CacheRecord) -> String {
+    if record.description.is_empty() {
+        record.id.clone()
+    } else {
+        record.description.clone()
+    }
+}
+
+fn detail_lines(record: &CacheRecord) -> Vec<Line<'static>> {
+    let status = record.status();
+    let last_used = if record.last_used.is_empty() {
+        "never".to_owned()
+    } else {
+        let uses = match record.usage_count {
+            1 => "once".to_owned(),
+            n => format!("{n} times"),
+        };
+        format!(
+            "{} ({}) · used {uses}",
+            display_date(&record.last_used),
+            record.last_used_since,
+        )
+    };
+    vec![
+        field(
+            "Status",
+            vec![
+                status_span(status.label(), color(status)).bold(),
+                Span::raw(format!("  {}", status.explanation())),
+            ],
+        ),
+        field("Step", vec![Span::raw(step(record))]),
+        field("ID", vec![Span::raw(record.id.clone())]),
+        field("Type", vec![Span::raw(record.kind.clone())]),
+        field("Created", vec![Span::raw(display_date(&record.created))]),
+        field("Last used", vec![Span::raw(last_used)]),
+        field("Size", vec![Span::raw(size_text(record.size)).bold()]),
+        Line::default(),
+        Line::from("Build cache sizes come from `docker system df` and are rounded by Docker.")
+            .dim(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::docker_view::tests::text;
+
+    #[test]
+    fn steps_fall_back_to_the_id() {
+        let mut record = CacheRecord {
+            id: "k1".into(),
+            ..CacheRecord::default()
+        };
+        assert_eq!(step(&record), "k1");
+        record.description = "[2/5] RUN make".into();
+        assert_eq!(step(&record), "[2/5] RUN make");
+    }
+
+    #[test]
+    fn details_describe_use() {
+        let record = CacheRecord {
+            id: "k1".into(),
+            last_used: "2026-11-28 08:45:52.042184684 +0000 UTC".into(),
+            last_used_since: "2 days ago".into(),
+            usage_count: 4,
+            shared: true,
+            ..CacheRecord::default()
+        };
+        let lines = detail_lines(&record);
+        assert!(text(&lines[0]).contains("● shared"));
+        assert_eq!(
+            text(&lines[5]),
+            format!(
+                "{:<11}2026-11-28 08:45:52 UTC (2 days ago) · used 4 times",
+                "Last used"
+            )
+        );
+    }
+}

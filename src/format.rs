@@ -33,6 +33,15 @@ pub fn human_size_decimal(bytes: u64) -> String {
 
 /// Describes an age in seconds the way people say it: "3 weeks ago".
 pub fn human_age(seconds: i64) -> String {
+    if seconds < 60 {
+        "just now".to_owned()
+    } else {
+        format!("{} ago", human_duration(seconds))
+    }
+}
+
+/// Describes a duration in seconds roughly: "45 seconds", "3 weeks".
+pub fn human_duration(seconds: i64) -> String {
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;
@@ -40,7 +49,7 @@ pub fn human_age(seconds: i64) -> String {
     const MONTH: i64 = 30 * DAY;
     const YEAR: i64 = 365 * DAY;
     let (count, unit) = match seconds.max(0) {
-        s if s < MINUTE => return "just now".to_owned(),
+        s if s < MINUTE => (s, "second"),
         s if s < HOUR => (s / MINUTE, "minute"),
         s if s < DAY => (s / HOUR, "hour"),
         s if s < 2 * WEEK => (s / DAY, "day"),
@@ -49,7 +58,7 @@ pub fn human_age(seconds: i64) -> String {
         s => (s / YEAR, "year"),
     };
     let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} ago")
+    format!("{count} {unit}{plural}")
 }
 
 /// Formats an integer with thousands separators: `1234567` -> `1,234,567`.
@@ -114,6 +123,15 @@ mod tests {
         assert_eq!(human_age(21 * 86_400), "3 weeks ago");
         assert_eq!(human_age(90 * 86_400), "3 months ago");
         assert_eq!(human_age(800 * 86_400), "2 years ago");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(human_duration(-3), "0 seconds");
+        assert_eq!(human_duration(1), "1 second");
+        assert_eq!(human_duration(45), "45 seconds");
+        assert_eq!(human_duration(2 * 3600 + 5), "2 hours");
+        assert_eq!(human_duration(21 * 86_400), "3 weeks");
     }
 
     #[test]
