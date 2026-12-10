@@ -1,6 +1,7 @@
 //! The Docker tab: images, containers, volumes and build cache, each listed
 //! by size, loaded in the background; images, stopped containers and unused
-//! volumes can be removed, and the build cache pruned, after confirmation.
+//! volumes can be removed, and the build cache pruned, after confirmation;
+//! a cleanup dialog removes all of them in bulk.
 
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -10,8 +11,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use ratatui::layout::{Position, Rect};
 
 use super::Status;
+use super::cleanup::{CleanupDialog, CleanupJob, DialogOutcome};
 use super::list::ListCursor;
-use crate::docker::{self, CacheRecord, CacheStatus, Container, Image, Snapshot, Volume};
+use crate::docker::{
+    self, CacheRecord, CacheStatus, CleanupPlan, Container, Image, Selection, Snapshot, Volume,
+};
 
 /// The lists of the Docker tab.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,6 +89,10 @@ pub enum DockerOverlay {
     ConfirmRemove(Removable),
     /// Removing on a background thread.
     Removing(RemoveJob),
+    /// Choosing what the cleanup removes.
+    Cleanup(CleanupDialog),
+    /// The cleanup is running on a background thread.
+    CleaningUp(CleanupJob),
 }
 
 pub struct RemoveJob {
@@ -227,6 +235,7 @@ impl DockerTab {
     /// Picks up the results of finished background work, if any.
     pub(super) fn check(&mut self) {
         self.check_removal();
+        self.check_cleanup();
         self.check_load();
     }
 
@@ -265,7 +274,19 @@ impl DockerTab {
 
     /// Whether background work is running that the screen should follow.
     pub fn is_busy(&self) -> bool {
-        self.loading.is_some() || matches!(self.overlay, Some(DockerOverlay::Removing(_)))
+        self.loading.is_some()
+            || matches!(
+                self.overlay,
+                Some(DockerOverlay::Removing(_) | DockerOverlay::CleaningUp(_))
+            )
+    }
+
+    /// What a cleanup with `selection` would remove from the last read.
+    pub fn cleanup_plan(&self, selection: Selection) -> CleanupPlan {
+        self.snapshot
+            .as_ref()
+            .map(|s| CleanupPlan::new(s, selection))
+            .unwrap_or_default()
     }
 
     pub fn images(&self) -> &[Image] {
@@ -349,8 +370,72 @@ impl DockerTab {
             }
             KeyCode::Char('d') | KeyCode::Delete => self.ask_remove(),
             KeyCode::Char('p') if view == DockerView::BuildCache => self.ask_prune(),
+            KeyCode::Char('c') if self.snapshot.is_some() => {
+                self.overlay = Some(DockerOverlay::Cleanup(CleanupDialog::default()));
+            }
             _ => {}
         }
+    }
+
+    /// Starts the cleanup ticked in `dialog`, or keeps the dialog open
+    /// with a notice when it would remove nothing.
+    fn start_cleanup(&mut self, mut dialog: CleanupDialog) {
+        let plan = self.cleanup_plan(dialog.selection);
+        if plan.is_empty() {
+            dialog.notice = Some(if dialog.selection == Selection::default() {
+                "Tick at least one option first."
+            } else {
+                "Nothing to remove with what is ticked."
+            });
+            self.overlay = Some(DockerOverlay::Cleanup(dialog));
+            return;
+        }
+        match CleanupJob::start(plan) {
+            Ok(job) => self.overlay = Some(DockerOverlay::CleaningUp(job)),
+            Err(e) => self.status = Some(Status::Error(format!("Cannot start the cleanup: {e}"))),
+        }
+    }
+
+    /// Applies the result of a finished cleanup, if any.
+    fn check_cleanup(&mut self) {
+        let Some(DockerOverlay::CleaningUp(job)) = &self.overlay else {
+            return;
+        };
+        let Some(result) = job.try_finish() else {
+            return;
+        };
+        self.overlay = None;
+        match result {
+            Ok(report) => {
+                // Drop what went at once, without waiting for the next read.
+                if let Some(snapshot) = &mut self.snapshot {
+                    snapshot
+                        .containers
+                        .retain(|c| !report.containers.contains(&c.id));
+                    snapshot.images.retain(|i| !report.images.contains(&i.id));
+                    snapshot
+                        .volumes
+                        .retain(|v| !report.volumes.contains(&v.name));
+                }
+                for view in [
+                    DockerView::Images,
+                    DockerView::Containers,
+                    DockerView::Volumes,
+                ] {
+                    let len = self.len(view);
+                    let cursor = self.cursor_mut(view);
+                    cursor.select(cursor.selected, len);
+                }
+                let summary = report.summary();
+                self.status = Some(if report.failures.is_empty() {
+                    Status::Info(summary)
+                } else {
+                    Status::Error(summary)
+                });
+            }
+            Err(e) => self.status = Some(Status::Error(format!("Cleanup interrupted: {e}"))),
+        }
+        self.refresh();
     }
 
     /// Asks to prune the reclaimable build cache, or says there is none.
@@ -391,8 +476,15 @@ impl DockerTab {
                     self.start_remove(target);
                 }
             }
-            // Keys are ignored until the removal is over.
-            busy @ Some(DockerOverlay::Removing(_)) => self.overlay = busy,
+            Some(DockerOverlay::Cleanup(mut dialog)) => match dialog.handle_key(key) {
+                DialogOutcome::Stay => self.overlay = Some(DockerOverlay::Cleanup(dialog)),
+                DialogOutcome::Cancel => {}
+                DialogOutcome::Run => self.start_cleanup(dialog),
+            },
+            // Keys are ignored until the work is over.
+            busy @ Some(DockerOverlay::Removing(_) | DockerOverlay::CleaningUp(_)) => {
+                self.overlay = busy;
+            }
             None => {}
         }
     }
@@ -613,6 +705,40 @@ mod tests {
         tab.handle_key(KeyEvent::from(KeyCode::Char('d')));
         assert!(tab.overlay.is_none());
         assert!(matches!(&tab.status, Some(Status::Error(e)) if e.contains("p prunes")));
+    }
+
+    #[test]
+    fn cleanup_with_nothing_to_remove_stays_open() {
+        let mut tab = DockerTab {
+            snapshot: Some(Snapshot {
+                containers: vec![container("a", "running")],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        tab.handle_key(KeyEvent::from(KeyCode::Char('c')));
+        assert!(matches!(tab.overlay, Some(DockerOverlay::Cleanup(_))));
+
+        // Nothing ticked yet.
+        tab.handle_overlay_key(KeyEvent::from(KeyCode::Char('y')));
+        let Some(DockerOverlay::Cleanup(dialog)) = &tab.overlay else {
+            panic!("the dialog closed");
+        };
+        assert_eq!(dialog.notice, Some("Tick at least one option first."));
+
+        // The only container is running: ticking containers removes nothing.
+        tab.handle_overlay_key(KeyEvent::from(KeyCode::Char('2')));
+        tab.handle_overlay_key(KeyEvent::from(KeyCode::Char('y')));
+        let Some(DockerOverlay::Cleanup(dialog)) = &tab.overlay else {
+            panic!("the dialog closed");
+        };
+        assert_eq!(
+            dialog.notice,
+            Some("Nothing to remove with what is ticked.")
+        );
+
+        tab.handle_overlay_key(KeyEvent::from(KeyCode::Esc));
+        assert!(tab.overlay.is_none());
     }
 
     #[test]
