@@ -1,7 +1,12 @@
-# Cross-compiling for 64-bit ARM Linux, such as a Raspberry Pi 4 or 5:
-#   rustup target add aarch64-unknown-linux-musl
+# Cross-compiling for ARM Linux, such as a Raspberry Pi:
+#   rustup target add aarch64-unknown-linux-musl         (64-bit, Pi 3/4/5)
 #   cargo build --release --target aarch64-unknown-linux-musl
-# The musl target links statically and rust-lld ships with Rust, so no C
+#   rustup target add armv7-unknown-linux-musleabihf     (32-bit, Pi 2/3/4)
+#   cargo build --release --target armv7-unknown-linux-musleabihf
+# The musl targets link statically and rust-lld ships with Rust, so no C
 # cross toolchain is needed.
 [target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+
+[target.armv7-unknown-linux-musleabihf]
 linker = "rust-lld"

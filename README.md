@@ -12,6 +12,32 @@ The **Disk** tab scans a directory in parallel and shows, while the scan runs an
 When Docker is installed, the **Docker** tab lists images, containers, volumes and
 build cache by size, with what uses each one, to see at a glance what can be cleaned up.
 
+## Download
+
+Every [GitHub release](https://github.com/PaoloPana/where-is-my-mem/releases) comes with
+prebuilt binaries, built by the `Release` workflow (`.github/workflows/release.yml`) when
+the release is published:
+
+| Platform                         | Archive                                                         |
+|----------------------------------|-----------------------------------------------------------------|
+| Linux x86_64 (static)            | `where-is-my-mem-<version>-x86_64-unknown-linux-musl.tar.gz`      |
+| Linux aarch64 (static), Pi 3/4/5 | `where-is-my-mem-<version>-aarch64-unknown-linux-musl.tar.gz`     |
+| Linux armv7 (static), 32-bit Pi  | `where-is-my-mem-<version>-armv7-unknown-linux-musleabihf.tar.gz` |
+| macOS Intel                      | `where-is-my-mem-<version>-x86_64-apple-darwin.tar.gz`            |
+| macOS Apple silicon              | `where-is-my-mem-<version>-aarch64-apple-darwin.tar.gz`           |
+| Windows x86_64                   | `where-is-my-mem-<version>-x86_64-pc-windows-msvc.zip`            |
+
+Each archive holds the binary and this README. `SHA256SUMS` lists the checksum of every
+archive (each one also has its own `.sha256` file); check a download with:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+The Linux binaries are statically linked with musl and run on any distribution. The macOS
+binaries are not signed: if Gatekeeper blocks the first run, remove the quarantine flag with
+`xattr -d com.apple.quarantine where-is-my-mem`.
+
 ## Building
 
 You need Rust 1.88 or newer. Install it with [rustup](https://rustup.rs/), then:
@@ -40,7 +66,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 
 The result is in `target/x86_64-unknown-linux-musl/release/`.
 
-### Raspberry Pi (and other 64-bit ARM Linux)
+### Raspberry Pi (and other ARM Linux)
 
 A Raspberry Pi 4 or 5 runs a 64-bit ARM kernel: check with `uname -m`, which prints
 `aarch64`. The project can be cross-compiled for it from any computer with Rust, without
@@ -57,6 +83,9 @@ cargo build --release --target aarch64-unknown-linux-musl
 
 Copy `target/aarch64-unknown-linux-musl/release/where-is-my-mem` to the Pi and run it.
 Alternatively, build directly on the Pi with the commands of the previous section.
+
+A 32-bit system (`uname -m` prints `armv7l`) takes the `armv7-unknown-linux-musleabihf`
+target instead, built the same way and also linked with `rust-lld`.
 
 ## Usage
 
@@ -371,6 +400,25 @@ cargo test
 ```bash
 cargo clippy --all-targets
 ```
+
+## Releases
+
+Publishing a GitHub release runs `.github/workflows/release.yml`: it checks out the
+release tag, builds every platform of the [Download](#download) table with
+`cargo build --locked --release` (binaries stripped), packages each one with
+`.github/scripts/package.sh` and, once all of them have built, attaches the archives, their
+`.sha256` files and `SHA256SUMS` to the release. Linux binaries are built on Ubuntu (ARM by
+cross-linking with `rust-lld`), macOS and Windows binaries on GitHub's macOS and Windows
+runners. The tag should match the version in `Cargo.toml` (`v0.1.0` for `0.1.0`); the
+workflow warns when it does not.
+
+To try the workflow without announcing a release, publish a pre-release (for example
+`v0.1.0-rc.1`): it triggers the workflow like a release. Alternatively, push a tag, create a
+draft release for it, and run **Actions → Release → Run workflow** with that tag; the
+binaries are attached to the draft. Running the workflow again replaces the files.
+
+Pull requests and pushes to `main` run `.github/workflows/ci.yml`: `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings` and `cargo test` on Linux.
 
 ## Roadmap
 
