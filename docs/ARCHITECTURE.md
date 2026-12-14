@@ -18,6 +18,7 @@ src/
 │   ├── cleanup.rs       the cleanup dialog and its background job
 │   ├── settings.rs      the settings dialog: rows, values, keys, clicks
 │   ├── dialog.rs        confirmation buttons: focus, keys, clicks
+│   ├── keys.rs          function keys, as shortcuts for the tabs' own keys
 │   ├── list.rs          selection, marks and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → one listing per directory, sent as read
