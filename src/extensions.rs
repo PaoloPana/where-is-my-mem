@@ -9,7 +9,7 @@ use std::path::Path;
 
 use ratatui::style::Color;
 
-use crate::scan::EntryKind;
+use crate::scan::{Entry, EntryKind};
 use crate::tree::{NodeId, SizeMode, Tree};
 
 /// Distinct colours handed out to the largest extensions, in order.
@@ -57,39 +57,33 @@ impl ExtStat {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ExtensionTable {
-    /// Sorted by size in the current mode, largest first.
+    /// Sorted by size as of the last [`ExtensionTable::sort`], largest first;
+    /// extensions found since then are at the end.
     stats: Vec<ExtStat>,
     /// Extension -> position in `stats`.
     rank: HashMap<String, usize>,
 }
 
 impl ExtensionTable {
-    pub fn build(tree: &Tree, mode: SizeMode) -> Self {
-        let mut by_ext: HashMap<String, ExtStat> = HashMap::new();
-        let files = tree
-            .descendants(tree.root())
-            .map(|id| tree.node(id))
-            .filter(|n| n.kind != EntryKind::Dir);
-        for node in files {
-            let ext = extension_of(&node.name);
-            let stat = by_ext.entry(ext.clone()).or_insert_with(|| ExtStat {
-                ext,
-                files: 0,
-                apparent: 0,
-                disk: 0,
-            });
-            stat.files += 1;
-            stat.apparent += node.apparent;
-            stat.disk += node.disk;
+    /// Adds per-extension totals, e.g. a [`tally`] of what the scan just
+    /// found. The order is updated by the next [`ExtensionTable::sort`].
+    pub fn merge(&mut self, stats: Vec<ExtStat>) {
+        for stat in stats {
+            match self.rank.get(&stat.ext) {
+                Some(&index) => {
+                    let total = &mut self.stats[index];
+                    total.files += stat.files;
+                    total.apparent += stat.apparent;
+                    total.disk += stat.disk;
+                }
+                None => {
+                    self.rank.insert(stat.ext.clone(), self.stats.len());
+                    self.stats.push(stat);
+                }
+            }
         }
-        let mut table = ExtensionTable {
-            stats: by_ext.into_values().collect(),
-            rank: HashMap::new(),
-        };
-        table.sort(mode);
-        table
     }
 
     /// Subtracts the files below `id` from the statistics, e.g. before the
@@ -131,6 +125,14 @@ impl ExtensionTable {
         &self.stats
     }
 
+    /// The extensions that get a colour of their own, in palette order.
+    pub fn colored(&self) -> impl Iterator<Item = &str> {
+        self.stats
+            .iter()
+            .take(PALETTE.len())
+            .map(|s| s.ext.as_str())
+    }
+
     pub fn color_at(&self, rank: usize) -> Color {
         PALETTE.get(rank).copied().unwrap_or(OTHER_COLOR)
     }
@@ -141,6 +143,33 @@ impl ExtensionTable {
             .get(&extension_of(file_name))
             .map_or(OTHER_COLOR, |&rank| self.color_at(rank))
     }
+}
+
+/// Per-extension totals of the files among `entries`, e.g. those of one
+/// directory: a folder holds few extensions, so the table then merges a
+/// handful of rows instead of every file.
+pub fn tally(entries: &[Entry]) -> Vec<ExtStat> {
+    let mut stats: Vec<ExtStat> = Vec::new();
+    for entry in entries.iter().filter(|e| e.kind != EntryKind::Dir) {
+        let ext = extension_of(&entry.name);
+        let index = match stats.iter().position(|s| s.ext == ext) {
+            Some(index) => index,
+            None => {
+                stats.push(ExtStat {
+                    ext,
+                    files: 0,
+                    apparent: 0,
+                    disk: 0,
+                });
+                stats.len() - 1
+            }
+        };
+        let stat = &mut stats[index];
+        stat.files += 1;
+        stat.apparent += entry.apparent;
+        stat.disk += entry.disk;
+    }
+    stats
 }
 
 /// Lower-case extension of a file name, empty if it has none.
@@ -155,18 +184,46 @@ pub fn extension_of(file_name: &OsStr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::ScanNode;
-    use std::path::PathBuf;
+    use crate::tree::test_support::{build, dir, file};
 
-    fn file(name: &str, size: u64) -> ScanNode {
-        ScanNode {
+    fn entry(name: &str, kind: EntryKind, size: u64) -> Entry {
+        Entry {
             name: name.into(),
-            kind: EntryKind::File,
+            kind,
             apparent: size,
             disk: size,
-            files: 1,
-            children: vec![],
         }
+    }
+
+    /// The table of every file in `tree`, tallied by folder as in a scan.
+    fn table(tree: &Tree, mode: SizeMode) -> ExtensionTable {
+        let mut table = ExtensionTable::default();
+        for dir in tree.descendants(tree.root()) {
+            let entries: Vec<Entry> = tree
+                .children(dir)
+                .iter()
+                .map(|&id| {
+                    let node = tree.node(id);
+                    Entry {
+                        name: node.name.to_os_string(),
+                        kind: node.kind,
+                        apparent: node.apparent,
+                        disk: node.disk,
+                    }
+                })
+                .collect();
+            table.merge(tally(&entries));
+        }
+        table.sort(mode);
+        table
+    }
+
+    fn labels(table: &ExtensionTable) -> Vec<(String, u64, u64)> {
+        table
+            .stats()
+            .iter()
+            .map(|s| (s.label().to_owned(), s.files, s.disk))
+            .collect()
     }
 
     #[test]
@@ -179,59 +236,83 @@ mod tests {
 
     #[test]
     fn aggregates_and_ranks_extensions() {
-        let children = vec![
-            file("a.mp4", 900),
-            file("b.MP4", 100),
-            file("c.txt", 50),
-            file("README", 20),
-        ];
-        let root = ScanNode {
-            name: "/x".into(),
-            kind: EntryKind::Dir,
-            apparent: 1070,
-            disk: 1070,
-            files: 4,
-            children,
-        };
-        let tree = Tree::from_scan(root, PathBuf::from("/x"), SizeMode::Disk);
-        let table = ExtensionTable::build(&tree, SizeMode::Disk);
+        let tree = build(
+            dir(
+                "/x",
+                vec![
+                    file("a.mp4", 900, 900),
+                    file("b.MP4", 100, 100),
+                    file("c.txt", 50, 50),
+                    file("README", 20, 20),
+                ],
+            ),
+            SizeMode::Disk,
+        );
+        let table = table(&tree, SizeMode::Disk);
 
-        let exts: Vec<_> = table
-            .stats()
-            .iter()
-            .map(|s| (s.label(), s.files, s.disk))
-            .collect();
-        assert_eq!(exts, [("mp4", 2, 1000), ("txt", 1, 50), ("(none)", 1, 20)]);
+        assert_eq!(
+            labels(&table),
+            [
+                ("mp4".into(), 2, 1000),
+                ("txt".into(), 1, 50),
+                ("(none)".into(), 1, 20)
+            ]
+        );
         assert_eq!(table.color_for(OsStr::new("x.mp4")), PALETTE[0]);
         assert_eq!(table.color_for(OsStr::new("unknown.zzz")), OTHER_COLOR);
+        assert_eq!(table.colored().collect::<Vec<_>>(), ["mp4", "txt", ""]);
+    }
+
+    #[test]
+    fn tallies_files_by_extension() {
+        let stats = tally(&[
+            entry("a.JPG", EntryKind::File, 10),
+            entry("photos", EntryKind::Dir, 4096),
+            entry("b.jpg", EntryKind::File, 5),
+            entry("link", EntryKind::Other, 1),
+        ]);
+        let rows: Vec<_> = stats.iter().map(|s| (s.label(), s.files, s.disk)).collect();
+        assert_eq!(rows, [("jpg", 2, 15), ("(none)", 1, 1)]);
+    }
+
+    #[test]
+    fn merged_tallies_are_ranked_by_the_next_sort() {
+        let mut table = ExtensionTable::default();
+        table.merge(tally(&[entry("a.txt", EntryKind::File, 10)]));
+        table.sort(SizeMode::Disk);
+        table.merge(tally(&[
+            entry("b.txt", EntryKind::File, 10),
+            entry("c.iso", EntryKind::File, 500),
+        ]));
+        assert_eq!(
+            labels(&table),
+            [("txt".into(), 2, 20), ("iso".into(), 1, 500)]
+        );
+        table.sort(SizeMode::Disk);
+        assert_eq!(
+            labels(&table),
+            [("iso".into(), 1, 500), ("txt".into(), 2, 20)]
+        );
+        assert_eq!(table.color_for(OsStr::new("y.iso")), PALETTE[0]);
     }
 
     #[test]
     fn removing_a_subtree_updates_stats() {
-        let photos = ScanNode {
-            name: "photos".into(),
-            kind: EntryKind::Dir,
-            apparent: 800,
-            disk: 800,
-            files: 2,
-            children: vec![file("a.jpg", 500), file("b.txt", 300)],
-        };
-        let root = ScanNode {
-            name: "/x".into(),
-            kind: EntryKind::Dir,
-            apparent: 1200,
-            disk: 1200,
-            files: 4,
-            children: vec![photos, file("c.txt", 350), file("d.jpg", 50)],
-        };
-        let tree = Tree::from_scan(root, PathBuf::from("/x"), SizeMode::Disk);
-        let mut table = ExtensionTable::build(&tree, SizeMode::Disk);
-        let labels = |t: &ExtensionTable| -> Vec<(String, u64, u64)> {
-            t.stats()
-                .iter()
-                .map(|s| (s.label().to_owned(), s.files, s.disk))
-                .collect()
-        };
+        let tree = build(
+            dir(
+                "/x",
+                vec![
+                    dir(
+                        "photos",
+                        vec![file("a.jpg", 500, 500), file("b.txt", 300, 300)],
+                    ),
+                    file("c.txt", 350, 350),
+                    file("d.jpg", 50, 50),
+                ],
+            ),
+            SizeMode::Disk,
+        );
+        let mut table = table(&tree, SizeMode::Disk);
         assert_eq!(
             labels(&table),
             [("txt".into(), 2, 650), ("jpg".into(), 2, 550)]
