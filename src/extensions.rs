@@ -107,7 +107,7 @@ impl ExtensionTable {
             .map(|id| tree.node(id))
             .filter(|n| n.kind != EntryKind::Dir);
         for node in files {
-            let Some(&index) = self.rank.get(&extension_of(&node.name)) else {
+            let Some(&index) = self.rank.get(&extension_of(node.name)) else {
                 continue;
             };
             let stat = &mut self.stats[index];
@@ -188,7 +188,7 @@ impl ExtTotal {
 pub fn total_below(tree: &Tree, id: NodeId, ext: &str) -> ExtTotal {
     let mut total = ExtTotal::default();
     for node in tree.descendants(id).map(|id| tree.node(id)) {
-        if node.kind != EntryKind::Dir && has_extension(&node.name, ext) {
+        if node.kind != EntryKind::Dir && has_extension(node.name, ext) {
             total.files += 1;
             total.apparent += node.apparent;
             total.disk += node.disk;
@@ -441,7 +441,7 @@ mod tests {
             );
         }
         let photos = tree.children(tree.root())[0];
-        assert_eq!(&*tree.node(photos).name, OsStr::new("photos"));
+        assert_eq!(tree.node(photos).name, OsStr::new("photos"));
         assert_eq!(
             total_below(&tree, photos, "jpg"),
             ExtTotal {

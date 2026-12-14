@@ -576,7 +576,7 @@ impl Browser {
         for id in self.tree.settle_links(orphans) {
             let node = self.tree.node(id);
             self.extensions
-                .add_size(&node.name, node.apparent, node.disk);
+                .add_size(node.name, node.apparent, node.disk);
         }
         self.tree.sort_grown(self.mode);
         self.extensions.sort(self.mode);

@@ -20,7 +20,7 @@ src/
 │   ├── list.rs          selection, marks and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → one listing per directory, sent as read
-├── tree.rs              arena tree (Vec<Node> + NodeId), growing, sorting, paths, clearing
+├── tree.rs              arena tree (40-byte nodes + NodeId), growing, sorting, paths, clearing
 ├── links.rs             names of files with several hard links, which one carries the size
 ├── extensions.rs        per-extension stats and colour assignment
 ├── treemap.rs           squarified treemap layout, pure geometry
@@ -62,7 +62,21 @@ src/
   *grown*. Only grown folders are re-sorted, which gives the same order as a full sort at
   a fraction of the cost.
 - Building the tree while scanning, rather than from a separate recursive tree at the end,
-  also lowers peak memory: about 250 MB instead of 430 MB for 2 million files.
+  also lowers peak memory: about 250 MB instead of 430 MB for 2 million files (before the
+  smaller nodes below).
+
+### Memory per node
+
+- A node takes 40 bytes and allocates nothing of its own: sizes, where its name starts
+  and how long it is, its parent and, for a folder, an index in a separate folder table.
+- Names are packed one after the other in a single byte buffer instead of one heap
+  allocation each, which saved the allocator's per-block overhead on every entry.
+- Only folders, a small part of the entries, have a list of children and a file count, in
+  the folder table; any other entry counts as 1 file with no children.
+- `Tree::node` returns a small view (`Node`) built from these parts, so callers read
+  `name`, `parent`, `children` and the sizes as before.
+- A synthetic tree of 2 million entries (one folder for every 10 files) peaks at about
+  140 MB instead of 260 MB.
 
 ### Sizes
 

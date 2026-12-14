@@ -6,6 +6,11 @@
 //! `NodeId` keeps naming the same entry while the tree grows. Entries that
 //! leave the tree (moved to the trash, or replaced by a rescan) are only
 //! detached: they stay in the arena, unreachable from the root.
+//!
+//! A disk can hold tens of millions of entries, so a node is kept small:
+//! 40 bytes, with no allocation of its own. Names are packed one after the
+//! other in a single buffer, and only folders, a small part of the entries,
+//! get a list of children and a file count, in a table of their own.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -53,19 +58,22 @@ impl SizeMode {
     }
 }
 
-#[derive(Debug)]
-pub struct Node {
-    pub name: Box<OsStr>,
+/// A view of one entry of the tree, as [`Tree::node`] gives it.
+#[derive(Debug, Clone, Copy)]
+pub struct Node<'a> {
+    pub name: &'a OsStr,
     pub kind: EntryKind,
     pub apparent: u64,
     pub disk: u64,
+    /// Files in a folder and below it; 1 for any other entry.
     pub files: u64,
     pub parent: Option<NodeId>,
-    /// Sorted by size (current [`SizeMode`]), largest first.
-    pub children: Vec<NodeId>,
+    /// Sorted by size (current [`SizeMode`]), largest first. Empty for
+    /// anything but a folder.
+    pub children: &'a [NodeId],
 }
 
-impl Node {
+impl Node<'_> {
     pub fn size(&self, mode: SizeMode) -> u64 {
         match mode {
             SizeMode::Disk => self.disk,
@@ -78,23 +86,47 @@ impl Node {
     }
 }
 
-impl Node {
-    fn new(entry: Entry, parent: Option<NodeId>) -> Self {
-        Node {
-            name: entry.name.into_boxed_os_str(),
-            kind: entry.kind,
-            apparent: entry.apparent,
-            disk: entry.disk,
-            files: u64::from(entry.kind != EntryKind::Dir),
-            parent,
-            children: Vec::new(),
-        }
+/// `Record::parent` of the root.
+const NO_PARENT: u32 = u32::MAX;
+/// `Record::folder` of an entry that is not a folder.
+const NO_FOLDER: u32 = u32::MAX;
+
+/// How the tree stores one entry.
+#[derive(Debug)]
+struct Record {
+    apparent: u64,
+    disk: u64,
+    /// Where the name starts in [`Tree::names`].
+    name_start: usize,
+    name_len: u32,
+    /// [`NO_PARENT`] for the root.
+    parent: u32,
+    /// Index in [`Tree::folders`], [`NO_FOLDER`] if not a folder.
+    folder: u32,
+    kind: EntryKind,
+}
+
+impl Record {
+    fn parent(&self) -> Option<NodeId> {
+        (self.parent != NO_PARENT).then_some(NodeId(self.parent))
     }
+}
+
+/// What only a folder has.
+#[derive(Debug, Default)]
+struct Folder {
+    /// Sorted by size (current [`SizeMode`]), largest first.
+    children: Vec<NodeId>,
+    files: u64,
 }
 
 #[derive(Debug)]
 pub struct Tree {
-    nodes: Vec<Node>,
+    nodes: Vec<Record>,
+    /// The names of all nodes, one after the other, as
+    /// [`OsStr::as_encoded_bytes`] gives them.
+    names: Vec<u8>,
+    folders: Vec<Folder>,
     /// Absolute path of the root node.
     root_path: PathBuf,
     /// Folders whose contents changed since the last sort: their children
@@ -107,11 +139,78 @@ pub struct Tree {
 impl Tree {
     /// A tree holding only `root`, the entry found at `root_path`.
     pub fn new(root: Entry, root_path: PathBuf) -> Self {
-        Tree {
-            nodes: vec![Node::new(root, None)],
+        let mut tree = Tree {
+            nodes: Vec::new(),
+            names: Vec::new(),
+            folders: Vec::new(),
             root_path,
             grown: HashSet::new(),
             links: HardLinks::default(),
+        };
+        tree.push(root, NO_PARENT);
+        tree
+    }
+
+    /// Appends a node for `entry` below `parent`, without adding its size
+    /// anywhere. Returns its file count.
+    fn push(&mut self, entry: Entry, parent: u32) -> u64 {
+        let name = entry.name.as_encoded_bytes();
+        let name_len = u32::try_from(name.len()).expect("a name longer than 4 GB");
+        let name_start = self.names.len();
+        self.names.extend_from_slice(name);
+        let folder = if entry.kind == EntryKind::Dir {
+            let index = u32::try_from(self.folders.len())
+                .ok()
+                .filter(|&i| i != NO_FOLDER)
+                .expect("more than 4 billion folders");
+            self.folders.push(Folder::default());
+            index
+        } else {
+            NO_FOLDER
+        };
+        self.nodes.push(Record {
+            apparent: entry.apparent,
+            disk: entry.disk,
+            name_start,
+            name_len,
+            parent,
+            folder,
+            kind: entry.kind,
+        });
+        u64::from(entry.kind != EntryKind::Dir)
+    }
+
+    /// The name of a node, from [`Tree::names`].
+    fn name_of(&self, record: &Record) -> &OsStr {
+        let bytes = &self.names[record.name_start..][..record.name_len as usize];
+        // SAFETY: these are exactly the bytes `as_encoded_bytes` gave for a
+        // whole `OsStr` in `push`, in this same process.
+        unsafe { OsStr::from_encoded_bytes_unchecked(bytes) }
+    }
+
+    fn folder(&self, id: NodeId) -> Option<&Folder> {
+        self.folders.get(self.nodes[id.index()].folder as usize)
+    }
+
+    fn folder_mut(&mut self, id: NodeId) -> Option<&mut Folder> {
+        self.folders.get_mut(self.nodes[id.index()].folder as usize)
+    }
+
+    /// Replaces `sub` with `add`, both (apparent, disk, files), in the
+    /// totals of the folder `id` and every folder above it, and notes them
+    /// as grown.
+    fn add_up(&mut self, id: NodeId, sub: (u64, u64, u64), add: (u64, u64, u64)) {
+        let mut current = Some(id);
+        while let Some(at) = current {
+            let record = &mut self.nodes[at.index()];
+            // Every folder above holds `sub`, so nothing underflows.
+            record.apparent = record.apparent - sub.0 + add.0;
+            record.disk = record.disk - sub.1 + add.1;
+            current = record.parent();
+            if let Some(folder) = self.folder_mut(at) {
+                folder.files = folder.files - sub.2 + add.2;
+                self.grown.insert(at);
+            }
         }
     }
 
@@ -128,26 +227,22 @@ impl Tree {
     ) -> impl Iterator<Item = NodeId> + use<> {
         let first = self.nodes.len();
         let (mut apparent, mut disk, mut files) = (0, 0, 0);
+        assert!(
+            entries.is_empty() || self.folder(parent).is_some(),
+            "entries added to something that is not a folder"
+        );
         for entry in entries {
-            let node = Node::new(entry, Some(parent));
-            apparent += node.apparent;
-            disk += node.disk;
-            files += node.files;
-            self.nodes.push(node);
+            apparent += entry.apparent;
+            disk += entry.disk;
+            files += self.push(entry, parent.0);
         }
+        // The last id is below `u32::MAX`, which stays free for `NO_PARENT`.
         let end = u32::try_from(self.nodes.len()).expect("more than 4 billion entries");
         let added = (first as u32..end).map(NodeId);
-        self.nodes[parent.index()].children.extend(added.clone());
-
-        let mut ancestor = Some(parent);
-        while let Some(current) = ancestor {
-            let node = &mut self.nodes[current.index()];
-            node.apparent += apparent;
-            node.disk += disk;
-            node.files += files;
-            self.grown.insert(current);
-            ancestor = node.parent;
+        if let Some(folder) = self.folder_mut(parent) {
+            folder.children.extend(added.clone());
         }
+        self.add_up(parent, (0, 0, 0), (apparent, disk, files));
         added
     }
 
@@ -168,7 +263,9 @@ impl Tree {
     pub fn clear(&mut self, id: NodeId, apparent: u64, disk: u64) -> Vec<LinkKey> {
         let orphans = self.forget_links_below(id);
         // Detached nodes keep their parent, but are no longer its children.
-        self.nodes[id.index()].children.clear();
+        if let Some(folder) = self.folder_mut(id) {
+            folder.children = Vec::new();
+        }
         self.resize(id, apparent, disk, 0);
         orphans
     }
@@ -209,21 +306,21 @@ impl Tree {
 
     /// Sets the sizes and file count of `id`, including what is below it,
     /// and applies the difference to every folder above, which are then
-    /// re-sorted by the next [`Tree::sort_grown`].
+    /// re-sorted by the next [`Tree::sort_grown`]. Anything but a folder
+    /// always counts 1 file.
     fn resize(&mut self, id: NodeId, apparent: u64, disk: u64, files: u64) {
-        let node = &self.nodes[id.index()];
+        let node = self.node(id);
         let old = (node.apparent, node.disk, node.files);
-        let mut current = Some(id);
-        while let Some(at) = current {
-            let node = &mut self.nodes[at.index()];
-            // Every folder above holds `old`, so nothing underflows.
-            node.apparent = node.apparent - old.0 + apparent;
-            node.disk = node.disk - old.1 + disk;
-            node.files = node.files - old.2 + files;
-            if node.is_dir() {
-                self.grown.insert(at);
-            }
-            current = node.parent;
+        debug_assert!(node.is_dir() || files == 1, "a file counts 1 file");
+        let record = &mut self.nodes[id.index()];
+        record.apparent = apparent;
+        record.disk = disk;
+        if let Some(folder) = self.folder_mut(id) {
+            folder.files = files;
+            self.grown.insert(id);
+        }
+        if let Some(parent) = self.nodes[id.index()].parent() {
+            self.add_up(parent, old, (apparent, disk, files));
         }
     }
 
@@ -250,12 +347,26 @@ impl Tree {
         self.nodes.len()
     }
 
-    pub fn node(&self, id: NodeId) -> &Node {
-        &self.nodes[id.index()]
+    pub fn node(&self, id: NodeId) -> Node<'_> {
+        let record = &self.nodes[id.index()];
+        let folder = self.folder(id);
+        Node {
+            name: self.name_of(record),
+            kind: record.kind,
+            apparent: record.apparent,
+            disk: record.disk,
+            files: folder.map_or(1, |f| f.files),
+            parent: record.parent(),
+            children: folder.map_or(&[], |f| &f.children),
+        }
     }
 
     pub fn children(&self, id: NodeId) -> &[NodeId] {
-        &self.node(id).children
+        self.folder(id).map_or(&[], |f| &f.children)
+    }
+
+    fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes[id.index()].parent()
     }
 
     /// `id` and every node below it, depth first.
@@ -277,14 +388,23 @@ impl Tree {
     }
 
     fn sort_children(&mut self, id: NodeId, mode: SizeMode) {
-        let mut children = std::mem::take(&mut self.nodes[id.index()].children);
+        let Some(folder) = self.folder_mut(id) else {
+            return;
+        };
+        let mut children = std::mem::take(&mut folder.children);
         children.sort_by(|&a, &b| {
-            let (a, b) = (self.node(a), self.node(b));
-            b.size(mode)
-                .cmp(&a.size(mode))
-                .then_with(|| a.name.cmp(&b.name))
+            let (a, b) = (&self.nodes[a.index()], &self.nodes[b.index()]);
+            let size = |r: &Record| match mode {
+                SizeMode::Disk => r.disk,
+                SizeMode::Apparent => r.apparent,
+            };
+            size(b)
+                .cmp(&size(a))
+                .then_with(|| self.name_of(a).cmp(self.name_of(b)))
         });
-        self.nodes[id.index()].children = children;
+        if let Some(folder) = self.folder_mut(id) {
+            folder.children = children;
+        }
     }
 
     /// Removes `id` and its subtree from the tree, e.g. after it was moved to
@@ -296,7 +416,7 @@ impl Tree {
     /// several hard links whose size went with the subtree, for
     /// [`Tree::settle_links`].
     pub fn detach(&mut self, id: NodeId, mode: SizeMode) -> Vec<LinkKey> {
-        let Some(parent) = self.node(id).parent else {
+        let Some(parent) = self.parent(id) else {
             return Vec::new();
         };
         let orphans = self.forget_links_below(id);
@@ -304,15 +424,19 @@ impl Tree {
             let node = self.node(id);
             (node.apparent, node.disk, node.files)
         };
-        self.nodes[parent.index()].children.retain(|&c| c != id);
+        if let Some(folder) = self.folder_mut(parent) {
+            folder.children.retain(|&c| c != id);
+        }
 
         let mut ancestor = Some(parent);
         while let Some(current) = ancestor {
-            let node = &mut self.nodes[current.index()];
-            node.apparent = node.apparent.saturating_sub(apparent);
-            node.disk = node.disk.saturating_sub(disk);
-            node.files = node.files.saturating_sub(files);
-            ancestor = node.parent;
+            let record = &mut self.nodes[current.index()];
+            record.apparent = record.apparent.saturating_sub(apparent);
+            record.disk = record.disk.saturating_sub(disk);
+            ancestor = record.parent();
+            if let Some(folder) = self.folder_mut(current) {
+                folder.files = folder.files.saturating_sub(files);
+            }
             if let Some(grandparent) = ancestor {
                 self.sort_children(grandparent, mode);
             }
@@ -324,7 +448,7 @@ impl Tree {
     /// a folder above it was detached.
     pub fn is_attached(&self, id: NodeId) -> bool {
         let mut current = id;
-        while let Some(parent) = self.node(current).parent {
+        while let Some(parent) = self.parent(current) {
             if !self.children(parent).contains(&current) {
                 return false;
             }
@@ -340,7 +464,7 @@ impl Tree {
             if at == folder {
                 return true;
             }
-            current = self.node(at).parent;
+            current = self.parent(at);
         }
         false
     }
@@ -350,7 +474,7 @@ impl Tree {
         self.children(id)
             .iter()
             .copied()
-            .find(|&child| *self.node(child).name == *name)
+            .find(|&child| self.node(child).name == name)
     }
 
     /// The names leading from `folder` down to `id`, which must be below
@@ -360,7 +484,7 @@ impl Tree {
         let mut current = id;
         while current != folder {
             names.push(self.node(current).name.to_os_string());
-            current = self.node(current).parent?;
+            current = self.parent(current)?;
         }
         names.reverse();
         Some(names)
@@ -382,7 +506,7 @@ impl Tree {
     /// Whether a folder above `id` is in `set`.
     pub fn has_ancestor_in(&self, id: NodeId, set: &HashSet<NodeId>) -> bool {
         let mut current = id;
-        while let Some(parent) = self.node(current).parent {
+        while let Some(parent) = self.parent(current) {
             if set.contains(&parent) {
                 return true;
             }
@@ -395,8 +519,8 @@ impl Tree {
     pub fn path(&self, id: NodeId) -> PathBuf {
         let mut names = Vec::new();
         let mut current = id;
-        while let Some(parent) = self.node(current).parent {
-            names.push(&*self.node(current).name);
+        while let Some(parent) = self.parent(current) {
+            names.push(self.node(current).name);
             current = parent;
         }
         let mut path = self.root_path.clone();
@@ -748,6 +872,31 @@ mod tests {
         let orphans = tree.detach(b, SizeMode::Disk);
         assert!(tree.settle_links(orphans).is_empty());
         assert_eq!(tree.node(root).disk, 0);
+    }
+
+    #[test]
+    fn a_node_takes_at_most_40_bytes() {
+        assert!(std::mem::size_of::<Record>() <= 40);
+    }
+
+    #[test]
+    fn names_are_kept_whole() {
+        let mut tree = build(dir("/data", vec![dir("ü ñ", vec![])]), SizeMode::Disk);
+        let folder = tree.children(tree.root())[0];
+        let entry = |name: &str| Entry {
+            name: name.into(),
+            kind: EntryKind::File,
+            apparent: 1,
+            disk: 1,
+        };
+        let added: Vec<_> = tree
+            .add_children(folder, vec![entry(""), entry("€.txt"), entry("a")])
+            .collect();
+        let names: Vec<_> = added.iter().map(|&id| tree.node(id).name).collect();
+        assert_eq!(names, ["", "€.txt", "a"]);
+        assert_eq!(tree.path(added[1]), PathBuf::from("/data/ü ñ/€.txt"));
+        assert!(tree.children(added[2]).is_empty());
+        assert_eq!(tree.node(added[2]).files, 1);
     }
 
     #[test]

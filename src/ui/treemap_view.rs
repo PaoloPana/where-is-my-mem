@@ -291,7 +291,7 @@ impl Painter<'_> {
             } else if node.is_dir() {
                 canvas.cushion(px, self.dimmed(DIR_COLOR, false));
             } else {
-                canvas.cushion(px, self.file_color(&extension_of(&node.name)));
+                canvas.cushion(px, self.file_color(&extension_of(node.name)));
             }
         }
         pixel_rects
