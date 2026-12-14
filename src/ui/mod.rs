@@ -203,7 +203,17 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
         let size = node.size(browser.mode);
         let name = node.name.to_string_lossy();
         let (marker, label) = match node.kind {
-            EntryKind::Dir => (Span::raw("▸ ").bold(), Span::raw(format!("{name}/")).bold()),
+            // A folder still being read spins.
+            EntryKind::Dir => match browser.reading(id) {
+                Some(job) => (
+                    Span::styled(
+                        format!("{} ", spinner(job.started.elapsed())),
+                        Style::new().fg(Color::Yellow).bold(),
+                    ),
+                    Span::raw(format!("{name}/")).bold(),
+                ),
+                None => (Span::raw("▸ ").bold(), Span::raw(format!("{name}/")).bold()),
+            },
             EntryKind::File => (
                 Span::styled(
                     "■ ",
@@ -396,8 +406,15 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
     let keys = disk_keys(browser, has_tabs);
 
     let summary = match (&browser.scan, &browser.rescan) {
-        (ScanState::Running(job), _) => scan_progress(job, "Scanning"),
-        (_, Some(rescan)) => scan_progress(&rescan.job, &format!("Rescanning {}", rescan.name)),
+        (ScanState::Running(job), _) => {
+            let found = browser.tree.node(browser.tree.root()).disk;
+            scan_progress(job, "Scanning", found)
+        }
+        (_, Some(rescan)) => scan_progress(
+            &rescan.job,
+            &format!("Rescanning {}", rescan.name),
+            browser.tree.node(rescan.folder).disk,
+        ),
         (
             ScanState::Done {
                 time,
@@ -456,19 +473,26 @@ fn disk_keys(browser: &Browser, has_tabs: bool) -> Vec<(&'static str, &'static s
     keys
 }
 
-/// What a scan found so far, for the footer while it runs.
-fn scan_progress(job: &ScanJob, what: &str) -> Line<'static> {
+/// What a scan found so far, for the footer while it runs, with a
+/// progress bar when what it will find is known beforehand: `found` is
+/// what it found on disk so far.
+fn scan_progress(job: &ScanJob, what: &str, found: u64) -> Line<'static> {
     let elapsed = job.started.elapsed();
     let progress = &job.progress;
     let entries = progress.files.load(Ordering::Relaxed) + progress.dirs.load(Ordering::Relaxed);
-    Line::from(format!(
-        "{} {what}: {} entries · {:.1}s · {} errors ",
-        spinner(elapsed),
+    let mut spans = vec![Span::raw(format!("{} {what}: ", spinner(elapsed)))];
+    if let Some(fraction) = job.fraction(found) {
+        // The bar's empty part shows on a grey background.
+        spans.push(Span::raw(bar(fraction, 12)).on_dark_gray());
+        spans.push(Span::raw(format!(" ~{:.0}% · ", fraction * 100.0)));
+    }
+    spans.push(Span::raw(format!(
+        "{} entries · {:.1}s · {} errors ",
         human_count(entries),
         elapsed.as_secs_f64(),
         human_count(job.errors()),
-    ))
-    .yellow()
+    )));
+    Line::from(spans).yellow()
 }
 
 /// Draws the open dialog, if any, centred over the screen.

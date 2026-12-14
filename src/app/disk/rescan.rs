@@ -94,7 +94,8 @@ impl Browser {
         };
         let own = scanner.root_entry();
         let counted = self.tree.links_counted_outside(folder);
-        let job = match ScanJob::spawn(scanner.with_counted_links(counted), folder, self.threads) {
+        let scanner = scanner.with_counted_links(counted);
+        let mut job = match ScanJob::spawn(scanner, &self.tree, folder, self.threads) {
             Ok(job) => job,
             Err(e) => {
                 self.status = Some(Status::Error(format!("Cannot rescan: {e:#}")));
@@ -107,6 +108,8 @@ impl Browser {
         let place = self.save_place(folder);
         let node = self.tree.node(folder);
         let before = (node.apparent, node.disk);
+        // The folder is probably about as large as it was.
+        job.expected = Some(node.disk);
         self.extensions
             .remove_subtree(&self.tree, folder, self.mode);
         let orphans = self.tree.clear(folder, own.apparent, own.disk);
@@ -567,6 +570,7 @@ mod tests {
         let browser = scanned(dir.path());
         let job = ScanJob::spawn(
             Scanner::new(dir.path(), ScanOptions::default()).unwrap(),
+            &browser.tree,
             browser.tree.root(),
             Some(1),
         )

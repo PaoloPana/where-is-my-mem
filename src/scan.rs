@@ -77,8 +77,9 @@ pub struct HardLink {
     pub counted: bool,
 }
 
-/// The entries of one directory. A directory's listing is always sent
-/// before the listings of its subdirectories.
+/// The entries of one directory. Each directory scanned gets exactly one,
+/// even when empty or unreadable, sent before the listings of its
+/// subdirectories.
 #[derive(Debug)]
 pub struct Listing {
     pub dir: DirToken,
@@ -165,6 +166,25 @@ impl Scanner {
         self.meta.is_dir()
     }
 
+    /// Roughly what the scan will find on disk, when that can be known
+    /// beforehand: the space in use on the root's filesystem, when the root
+    /// is where that filesystem is mounted and the scan stays on it.
+    /// Otherwise (a folder inside a filesystem, or crossing mounts) the
+    /// filesystem's usage says nothing about the root.
+    pub fn expected_disk(&self) -> Option<u64> {
+        if self.opts.cross_mounts || !self.meta.is_dir() {
+            return None;
+        }
+        let root = fs::canonicalize(&self.root).ok()?;
+        if let Some(parent) = root.parent() {
+            let parent = fs::symlink_metadata(parent).ok()?;
+            if device_id(&parent) == device_id(&self.meta) {
+                return None;
+            }
+        }
+        used_space(&root)
+    }
+
     /// The root itself, named by its full path. When it is a directory, its
     /// listing carries [`DirToken::ROOT`].
     pub fn root_entry(&self) -> Entry {
@@ -202,10 +222,18 @@ impl Scanner {
 
 fn scan_dir(path: PathBuf, token: DirToken, ctx: &Ctx) {
     ctx.progress.dirs.fetch_add(1, Ordering::Relaxed);
+    // Every directory gets a listing, even one that is empty or cannot be
+    // read: the UI waits for it to stop showing the directory as being read.
     let entries = match fs::read_dir(&path) {
         Ok(entries) => entries,
         Err(_) => {
             ctx.progress.add_error();
+            (ctx.emit)(Listing {
+                dir: token,
+                entries: Vec::new(),
+                first_subdir: token,
+                links: Vec::new(),
+            });
             return;
         }
     };
@@ -252,10 +280,6 @@ fn scan_dir(path: PathBuf, token: DirToken, ctx: &Ctx) {
             disk,
         });
     }
-    if listed.is_empty() {
-        return;
-    }
-
     let first_subdir = ctx.next_token.fetch_add(subdirs.len(), Ordering::Relaxed);
     (ctx.emit)(Listing {
         dir: token,
@@ -315,6 +339,35 @@ fn device_id(_meta: &Metadata) -> u64 {
     0
 }
 
+/// Space in use on the filesystem holding `path`, as `df` counts it.
+#[cfg(unix)]
+fn used_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string and `stat` is large enough
+    // for the result, which is only read once the call succeeded.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    // The field types vary between platforms.
+    #[allow(clippy::unnecessary_cast)]
+    let (blocks, free, block_size) = (
+        stat.f_blocks as u64,
+        stat.f_bfree as u64,
+        stat.f_frsize as u64,
+    );
+    Some(blocks.saturating_sub(free).saturating_mul(block_size))
+}
+
+#[cfg(not(unix))]
+fn used_space(_path: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(unix)]
 fn hardlink_key(meta: &Metadata) -> Option<LinkKey> {
     use std::os::unix::fs::MetadataExt;
@@ -350,6 +403,22 @@ mod tests {
         sent.into_inner().unwrap()
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_a_mount_point_knows_what_to_expect() {
+        // `/` is always where a filesystem is mounted.
+        let root = Scanner::new(Path::new("/"), ScanOptions::default()).unwrap();
+        assert!(root.expected_disk().is_some_and(|used| used > 0));
+        let crossing = ScanOptions { cross_mounts: true };
+        let root = Scanner::new(Path::new("/"), crossing).unwrap();
+        assert_eq!(root.expected_disk(), None);
+        // A folder inside a filesystem.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("inner")).unwrap();
+        let inner = Scanner::new(&dir.path().join("inner"), ScanOptions::default()).unwrap();
+        assert_eq!(inner.expected_disk(), None);
+    }
+
     fn names(listing: &Listing) -> Vec<String> {
         let mut names: Vec<String> = listing
             .entries
@@ -372,8 +441,11 @@ mod tests {
         let progress = Progress::default();
         let sent = listings(dir.path(), &progress);
 
-        // The empty folder sends no listing.
-        assert_eq!(sent.len(), 3);
+        // The empty folder sends an empty listing.
+        assert_eq!(sent.len(), 4);
+        let (_, empty_token) = sent[0].subdirs().find(|(e, _)| e.name == "empty").unwrap();
+        let empty = sent.iter().find(|l| l.dir == empty_token).unwrap();
+        assert!(empty.entries.is_empty());
         assert_eq!(sent[0].dir, DirToken::ROOT);
         assert_eq!(names(&sent[0]), ["a.txt", "empty", "sub"]);
         let (sub, sub_token) = sent[0].subdirs().find(|(e, _)| e.name == "sub").unwrap();

@@ -47,7 +47,8 @@ src/
   its entries are sent through a channel as one *listing*, and its subfolders are then
   scanned in parallel.
 - A listing names its folder by a token and gives each subfolder a new one, so the UI can
-  tell where to attach it. A folder's listing is always sent before its subfolders' ones.
+  tell where to attach it. A folder's listing is always sent before its subfolders' ones,
+  and every folder gets one, even when empty or unreadable.
 - The scanner threads also tally each listing's files by extension, so the UI merges a few
   rows per folder instead of one per file.
 
@@ -61,6 +62,16 @@ src/
 - Adding a listing adds its sizes to its folder and every folder above, and notes them as
   *grown*. Only grown folders are re-sorted, which gives the same order as a full sort at
   a fraction of the cost.
+- While adding listings, the UI keeps, for each folder still being read, how many folders
+  at or below it still wait for their listing (counting the folders above a rescanned
+  one). Only folders being read are counted, not the whole tree, so nodes stay as small;
+  a folder with a count spins in the list instead of showing `▸`.
+- The footer's progress bar compares what was found on disk so far with an estimate made
+  before the scan: the space in use on the filesystem (`statvfs`) when the root is where
+  that filesystem is mounted and mounts are not crossed, or the folder's previous size for
+  a rescan. Without an estimate (any other folder) there is no bar. The bar stops at 99%
+  until the scan is over, as compression, snapshots or unreadable folders make the
+  estimate a little off.
 - Building the tree while scanning, rather than from a separate recursive tree at the end,
   also lowers peak memory: about 250 MB instead of 430 MB for 2 million files (before the
   smaller nodes below).

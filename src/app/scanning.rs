@@ -1,6 +1,7 @@
 //! The disk scan running in the background, and how its listings reach
 //! the tree the disk tab shows.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -51,6 +52,9 @@ enum ScanEvent {
 pub struct ScanJob {
     pub progress: Arc<Progress>,
     pub started: Instant,
+    /// Roughly what the scan will find on disk, when known beforehand: the
+    /// progress bar compares it with what was found so far.
+    pub expected: Option<u64>,
     rx: Receiver<ScanEvent>,
     grafter: Grafter,
     last_refresh: Option<Instant>,
@@ -77,14 +81,21 @@ impl ScanJob {
         let scanner =
             Scanner::new(root, opts).with_context(|| format!("cannot scan {}", root.display()))?;
         let tree = Tree::new(scanner.root_entry(), root.to_path_buf());
-        let job = ScanJob::spawn(scanner, tree.root(), threads)?;
+        let expected = scanner.expected_disk();
+        let mut job = ScanJob::spawn(scanner, &tree, tree.root(), threads)?;
+        job.expected = expected;
         Ok((tree, job))
     }
 
     /// Runs `scanner` on background threads; its listings go below the
     /// folder `into`, which must be empty: the whole tree's root at first,
     /// or a folder that is read again.
-    pub fn spawn(scanner: Scanner, into: NodeId, threads: Option<usize>) -> Result<Self> {
+    pub fn spawn(
+        scanner: Scanner,
+        tree: &Tree,
+        into: NodeId,
+        threads: Option<usize>,
+    ) -> Result<Self> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.unwrap_or(0))
             .stack_size(SCAN_STACK_SIZE)
@@ -113,8 +124,9 @@ impl ScanJob {
         Ok(ScanJob {
             progress,
             started: Instant::now(),
+            expected: None,
             rx,
-            grafter: Grafter::new(into),
+            grafter: Grafter::new(tree, into),
             last_refresh: None,
             behind: false,
         })
@@ -122,6 +134,20 @@ impl ScanJob {
 
     pub fn errors(&self) -> u64 {
         self.progress.errors.load(Ordering::Relaxed)
+    }
+
+    /// Whether the folder `id` is still being read: its own listing, or
+    /// that of a folder below it, has not been added to the tree yet.
+    pub fn is_reading(&self, id: NodeId) -> bool {
+        self.grafter.pending.contains_key(&id)
+    }
+
+    /// How far the scan has got, from 0 to 1, when what it will find is
+    /// known beforehand: `found` is what it found so far, on disk. Short of
+    /// 1 until it is over, as the estimate may be a little off.
+    pub fn fraction(&self, found: u64) -> Option<f64> {
+        let expected = self.expected?;
+        Some(estimate(found, expected))
     }
 
     /// Whether listings are waiting to be added: then the caller should
@@ -169,20 +195,56 @@ impl ScanJob {
     }
 }
 
+/// Highest fraction shown before the scan is over.
+const MAX_ESTIMATE: f64 = 0.99;
+
+fn estimate(found: u64, expected: u64) -> f64 {
+    if expected == 0 {
+        return MAX_ESTIMATE;
+    }
+    (found as f64 / expected as f64).min(MAX_ESTIMATE)
+}
+
 /// Adds listings to the tree, below the node of the directory each one
 /// lists.
 struct Grafter {
     /// The node of each directory a listing announced, by token, until its
     /// own listing arrives.
     dirs: Vec<Option<NodeId>>,
+    /// For each folder still being read, how many folders at or below it
+    /// wait for their listing. Folders above the scanned one count too.
+    /// Only the folders being read are here, not the whole tree.
+    pending: HashMap<NodeId, usize>,
 }
 
 impl Grafter {
-    /// Adds the root's listing to the folder `root`.
-    fn new(root: NodeId) -> Self {
+    /// Adds the root's listing to the folder `root` of `tree`.
+    fn new(tree: &Tree, root: NodeId) -> Self {
         let mut dirs = vec![None; DirToken::ROOT.index() + 1];
         dirs[DirToken::ROOT.index()] = Some(root);
-        Grafter { dirs }
+        let mut grafter = Grafter {
+            dirs,
+            pending: HashMap::new(),
+        };
+        grafter.shift_pending(tree, root, 1, 0);
+        grafter
+    }
+
+    /// Adds `add` to the pending count of `from` and of every folder above
+    /// it, and takes `sub` away, forgetting folders that no longer wait.
+    fn shift_pending(&mut self, tree: &Tree, from: NodeId, add: usize, sub: usize) {
+        if add == sub {
+            return;
+        }
+        let mut current = Some(from);
+        while let Some(id) = current {
+            let count = self.pending.entry(id).or_default();
+            *count = *count + add - sub;
+            if *count == 0 {
+                self.pending.remove(&id);
+            }
+            current = tree.parent(id);
+        }
     }
 
     fn add(&mut self, tree: &mut Tree, listing: Listing) {
@@ -202,12 +264,18 @@ impl Grafter {
             self.dirs.resize(end, None);
         }
         let ids: Vec<NodeId> = tree.add_children(parent, listing.entries).collect();
+        let mut subdirs = 0;
         for &id in &ids {
             if tree.node(id).is_dir() {
                 self.dirs[token] = Some(id);
+                self.pending.insert(id, 1);
                 token += 1;
+                subdirs += 1;
             }
         }
+        // The folder no longer waits for its own listing, but for those of
+        // its subfolders.
+        self.shift_pending(tree, parent, subdirs, 1);
         for link in &listing.links {
             tree.add_link(ids[link.index], link);
         }
@@ -247,7 +315,7 @@ mod tests {
     #[test]
     fn listings_find_their_folder_in_any_order() {
         let mut tree = Tree::new(entry("/r", EntryKind::Dir, 0), PathBuf::from("/r"));
-        let mut grafter = Grafter::new(tree.root());
+        let mut grafter = Grafter::new(&tree, tree.root());
         // The root announces folders 1 and 2; folder 2 then announces 4 and
         // folder 1 announces 3, each in parallel, and 4's listing arrives
         // before 3's.
@@ -281,6 +349,61 @@ mod tests {
         assert_eq!(path_of("other.txt"), PathBuf::from("/r/a/a1/other.txt"));
         assert_eq!(tree.node(tree.root()).disk, 28);
         assert_eq!(tree.node(tree.root()).files, 3);
+    }
+
+    #[test]
+    fn folders_spin_until_everything_below_them_is_read() {
+        let mut tree = Tree::new(entry("/r", EntryKind::Dir, 0), PathBuf::from("/r"));
+        let root = tree.root();
+        let mut grafter = Grafter::new(&tree, root);
+        assert!(grafter.pending.contains_key(&root));
+        let find = |tree: &Tree, name: &str| {
+            tree.descendants(tree.root())
+                .find(|&id| *tree.node(id).name == *OsString::from(name))
+                .unwrap()
+        };
+        let waiting = |grafter: &Grafter, tree: &Tree, names: &[&str]| {
+            let mut found: Vec<String> = grafter
+                .pending
+                .keys()
+                .map(|&id| tree.node(id).name.to_string_lossy().into_owned())
+                .collect();
+            found.sort();
+            assert_eq!(found, names);
+        };
+
+        let first = vec![
+            entry("a", EntryKind::Dir, 0),
+            entry("b", EntryKind::Dir, 0),
+            entry("x.bin", EntryKind::File, 1),
+        ];
+        grafter.add(&mut tree, listing(0, 1, first));
+        waiting(&grafter, &tree, &["/r", "a", "b"]);
+        assert_eq!(grafter.pending[&root], 2);
+
+        grafter.add(
+            &mut tree,
+            listing(1, 3, vec![entry("a1", EntryKind::Dir, 0)]),
+        );
+        waiting(&grafter, &tree, &["/r", "a", "a1", "b"]);
+        // An empty folder is read at once.
+        grafter.add(&mut tree, listing(2, 4, Vec::new()));
+        waiting(&grafter, &tree, &["/r", "a", "a1"]);
+        assert_eq!(grafter.pending[&find(&tree, "a")], 1);
+        grafter.add(
+            &mut tree,
+            listing(3, 4, vec![entry("f", EntryKind::File, 2)]),
+        );
+        assert!(grafter.pending.is_empty());
+    }
+
+    #[test]
+    fn estimates_stop_short_of_the_end() {
+        assert_eq!(estimate(0, 100), 0.0);
+        assert_eq!(estimate(50, 100), 0.5);
+        assert_eq!(estimate(100, 100), MAX_ESTIMATE);
+        assert_eq!(estimate(300, 100), MAX_ESTIMATE);
+        assert_eq!(estimate(10, 0), MAX_ESTIMATE);
     }
 
     #[cfg(unix)]
@@ -331,6 +454,7 @@ mod tests {
         }
         fs::hard_link(root.join("d1/e1/f7.bin"), root.join("d5/e4/twin.bin")).unwrap();
         std::os::unix::fs::symlink(root.join("d0"), root.join("d4/link")).unwrap();
+        fs::create_dir(root.join("d2/void")).unwrap();
 
         let (mut tree, mut job) = ScanJob::start(root, ScanOptions::default(), Some(2)).unwrap();
         let mut extensions = ExtensionTable::default();
@@ -345,8 +469,10 @@ mod tests {
         let (apparent, disk, files) = reference(root, &mut seen);
         let top = tree.node(tree.root());
         assert_eq!((top.apparent, top.disk, top.files), (apparent, disk, files));
-        // Root, 6 + 30 folders, 240 files, the hard link and the symlink.
-        assert_eq!(tree.len(), 1 + 36 + 240 + 2);
+        // Root, 6 + 30 + 1 folders, 240 files, the hard link and the symlink.
+        assert_eq!(tree.len(), 1 + 37 + 240 + 2);
+        // No folder is left spinning, not even the empty one.
+        assert!(job.grafter.pending.is_empty());
         assert_eq!(job.errors(), 0);
         let ext_files: u64 = extensions.stats().iter().map(|s| s.files).sum();
         assert_eq!(ext_files, files);

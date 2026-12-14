@@ -168,6 +168,18 @@ impl Browser {
         matches!(self.scan, ScanState::Running(_))
     }
 
+    /// The scan or rescan still reading the folder `id` or a folder below
+    /// it, if any.
+    pub fn reading(&self, id: NodeId) -> Option<&ScanJob> {
+        let scan = match &self.scan {
+            ScanState::Running(job) => Some(job),
+            ScanState::Done { .. } => None,
+        };
+        scan.into_iter()
+            .chain(self.rescan.as_ref().map(|rescan| &rescan.job))
+            .find(|job| job.is_reading(id))
+    }
+
     /// Whether the scan or a rescan found more than has been added to the
     /// tree yet.
     pub(super) fn scan_is_behind(&self) -> bool {
