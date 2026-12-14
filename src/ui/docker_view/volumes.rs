@@ -7,13 +7,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Row};
 
 use super::{
-    Column, Listing, column, counts_line, field, render_details, render_list, right, size_cell,
-    size_text, status_span, users_list, users_summary,
+    Column, Listing, column, counts_line, field, mark, render_details, render_list, right,
+    size_cell, size_text, status_span, users_list, users_summary,
 };
 use crate::app::DockerTab;
 use crate::docker::{Volume, VolumeStatus, short_id};
 use crate::format::human_count;
-use crate::ui::{confirm_hint, truncate_left};
+use crate::ui::truncate_left;
 
 const COLUMNS: [Column; 5] = [
     column("Volume", Constraint::Fill(1)),
@@ -48,6 +48,7 @@ pub(super) fn render(
         Some(error) => Line::from(format!("Cannot read volumes: {error}")).red(),
         None => Line::from("No volumes.").dim(),
     };
+    let marked = tab.volumes.marked.clone();
     render_list(
         frame,
         table,
@@ -64,7 +65,7 @@ pub(super) fn render(
                 .map(|volume| {
                     let status = volume.status();
                     Row::new(vec![
-                        Cell::from(name_line(volume)),
+                        Cell::from(mark(name_line(volume), marked.contains(&volume.name))),
                         Cell::from(volume.driver.clone()),
                         Cell::from(users_summary(&volume.containers)),
                         size_cell(volume.size),
@@ -123,8 +124,6 @@ pub(super) fn confirm_lines(volume: &Volume, text_width: usize) -> Vec<Line<'sta
         Line::from("The data is deleted for good: volumes have no trash.")
             .red()
             .bold(),
-        Line::default(),
-        confirm_hint("delete"),
     ]
 }
 
@@ -214,7 +213,7 @@ mod tests {
             "local · about 15.0 MB · com.docker.compose.project=shop"
         );
         assert!(lines[5].contains("deleted for good"));
-        assert!(lines[7].contains("delete"));
+        assert_eq!(lines.len(), 6);
 
         let anonymous = Volume {
             name: "d".repeat(64),

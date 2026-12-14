@@ -7,11 +7,16 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::Instant;
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use std::collections::HashSet;
+
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Position, Rect};
 
 use super::Status;
 use super::cleanup::{CleanupDialog, CleanupJob, DialogOutcome};
+use super::dialog::{Answer, Question};
 use super::list::ListCursor;
 use crate::docker::{
     self, CacheRecord, CacheStatus, CleanupPlan, Container, Image, Selection, Snapshot, Volume,
@@ -86,13 +91,30 @@ pub struct LoadJob {
 
 pub enum DockerOverlay {
     /// Waiting for the user to confirm a removal.
-    ConfirmRemove(Removable),
+    ConfirmRemove {
+        target: Removable,
+        question: Question,
+    },
+    /// Waiting for the user to confirm removing the marked entries of a view.
+    ConfirmMarked {
+        batch: MarkedBatch,
+        question: Question,
+    },
     /// Removing on a background thread.
     Removing(RemoveJob),
     /// Choosing what the cleanup removes.
     Cleanup(CleanupDialog),
     /// The cleanup is running on a background thread.
     CleaningUp(CleanupJob),
+}
+
+/// The marked entries of a view: those that can go, and why the others
+/// cannot.
+pub struct MarkedBatch {
+    pub view: DockerView,
+    pub plan: CleanupPlan,
+    /// `label: reason` for each marked entry that is left alone.
+    pub skipped: Vec<String>,
 }
 
 pub struct RemoveJob {
@@ -117,7 +139,11 @@ pub enum Removable {
 impl Removable {
     /// The selected entry of `view`, if it can be removed from there.
     fn selected_in(tab: &DockerTab, view: DockerView) -> Option<Self> {
-        let index = tab.cursor(view).selected;
+        Self::at(tab, view, tab.cursor(view).selected)
+    }
+
+    /// Entry `index` of `view`, if entries of `view` can be removed.
+    fn at(tab: &DockerTab, view: DockerView, index: usize) -> Option<Self> {
         match view {
             DockerView::Images => tab.images().get(index).cloned().map(Removable::Image),
             DockerView::Containers => tab
@@ -263,6 +289,13 @@ impl DockerTab {
                         .and_then(|key| self.position_of(view, &key))
                         .unwrap_or(0);
                     self.cursor_mut(view).selected = index;
+                    // Marks of entries that are gone go with them.
+                    let keys: HashSet<String> = (0..self.len(view))
+                        .filter_map(|i| self.key_at(view, i))
+                        .collect();
+                    self.cursor_mut(view)
+                        .marked
+                        .retain(|key| keys.contains(key));
                 }
             }
             Err(e) => self.error = Some(e),
@@ -373,8 +406,24 @@ impl DockerTab {
             KeyCode::Char('c') if self.snapshot.is_some() => {
                 self.overlay = Some(DockerOverlay::Cleanup(CleanupDialog::default()));
             }
+            KeyCode::Char(' ') if view != DockerView::BuildCache => {
+                let selected = self.cursor(view).selected;
+                if let Some(key) = self.key_at(view, selected) {
+                    let cursor = self.cursor_mut(view);
+                    cursor.toggle_mark(key);
+                    cursor.select(selected.saturating_add(1), len);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Unmarks everything in the current view; false if nothing was marked.
+    pub(super) fn clear_marks(&mut self) -> bool {
+        let cursor = self.cursor_mut(self.view);
+        let had_marks = !cursor.marked.is_empty();
+        cursor.marked.clear();
+        had_marks
     }
 
     /// Starts the cleanup ticked in `dialog`, or keeps the dialog open
@@ -390,7 +439,7 @@ impl DockerTab {
             self.overlay = Some(DockerOverlay::Cleanup(dialog));
             return;
         }
-        match CleanupJob::start(plan) {
+        match CleanupJob::start(plan, "Clean up Docker", "Cleaning up") {
             Ok(job) => self.overlay = Some(DockerOverlay::CleaningUp(job)),
             Err(e) => self.status = Some(Status::Error(format!("Cannot start the cleanup: {e}"))),
         }
@@ -417,6 +466,13 @@ impl DockerTab {
                         .volumes
                         .retain(|v| !report.volumes.contains(&v.name));
                 }
+                self.images.marked.retain(|id| !report.images.contains(id));
+                self.containers
+                    .marked
+                    .retain(|id| !report.containers.contains(id));
+                self.volumes
+                    .marked
+                    .retain(|name| !report.volumes.contains(name));
                 for view in [
                     DockerView::Images,
                     DockerView::Containers,
@@ -441,7 +497,12 @@ impl DockerTab {
     /// Asks to prune the reclaimable build cache, or says there is none.
     fn ask_prune(&mut self) {
         match Removable::reclaimable_build_cache(self) {
-            Some(target) => self.overlay = Some(DockerOverlay::ConfirmRemove(target)),
+            Some(target) => {
+                self.overlay = Some(DockerOverlay::ConfirmRemove {
+                    target,
+                    question: Question::default(),
+                });
+            }
             None => {
                 self.status = Some(Status::Error(
                     "Nothing to prune: no build cache record is reclaimable".into(),
@@ -465,17 +526,35 @@ impl DockerTab {
             }
         }
         let (view, len) = (self.view, self.len(self.view));
-        self.cursor_mut(view).handle_mouse(mouse, len);
+        let clicked = self.cursor_mut(view).handle_mouse(mouse, len);
+        // Ctrl+click marks, where entries can be removed.
+        let mark =
+            mouse.modifiers.contains(KeyModifiers::CONTROL) && view != DockerView::BuildCache;
+        if let (Some(index), true) = (clicked, mark)
+            && let Some(key) = self.key_at(view, index)
+        {
+            self.cursor_mut(view).toggle_mark(key);
+        }
     }
 
     pub(super) fn handle_overlay_key(&mut self, key: KeyEvent) {
         match self.overlay.take() {
-            // Only an explicit `y` confirms; any other key cancels.
-            Some(DockerOverlay::ConfirmRemove(target)) => {
-                if matches!(key.code, KeyCode::Char('y' | 'Y')) {
-                    self.start_remove(target);
-                }
-            }
+            Some(DockerOverlay::ConfirmRemove {
+                target,
+                mut question,
+            }) => match question.handle_key(key) {
+                Some(Answer::Confirm) => self.start_remove(target),
+                Some(Answer::Cancel) => {}
+                None => self.overlay = Some(DockerOverlay::ConfirmRemove { target, question }),
+            },
+            Some(DockerOverlay::ConfirmMarked {
+                batch,
+                mut question,
+            }) => match question.handle_key(key) {
+                Some(Answer::Confirm) => self.start_marked(batch),
+                Some(Answer::Cancel) => {}
+                None => self.overlay = Some(DockerOverlay::ConfirmMarked { batch, question }),
+            },
             Some(DockerOverlay::Cleanup(mut dialog)) => match dialog.handle_key(key) {
                 DialogOutcome::Stay => self.overlay = Some(DockerOverlay::Cleanup(dialog)),
                 DialogOutcome::Cancel => {}
@@ -489,9 +568,40 @@ impl DockerTab {
         }
     }
 
-    /// Asks for confirmation, or explains in the footer why the selected
-    /// entry cannot be removed. Build cache records are not removed here.
+    /// Dialogs only answer clicks on their own buttons and options.
+    pub(super) fn handle_overlay_mouse(&mut self, mouse: MouseEvent) {
+        match self.overlay.take() {
+            Some(DockerOverlay::ConfirmRemove { target, question }) => {
+                match question.handle_mouse(mouse) {
+                    Some(Answer::Confirm) => self.start_remove(target),
+                    Some(Answer::Cancel) => {}
+                    None => self.overlay = Some(DockerOverlay::ConfirmRemove { target, question }),
+                }
+            }
+            Some(DockerOverlay::ConfirmMarked { batch, question }) => {
+                match question.handle_mouse(mouse) {
+                    Some(Answer::Confirm) => self.start_marked(batch),
+                    Some(Answer::Cancel) => {}
+                    None => self.overlay = Some(DockerOverlay::ConfirmMarked { batch, question }),
+                }
+            }
+            Some(DockerOverlay::Cleanup(mut dialog)) => match dialog.handle_mouse(mouse) {
+                DialogOutcome::Stay => self.overlay = Some(DockerOverlay::Cleanup(dialog)),
+                DialogOutcome::Cancel => {}
+                DialogOutcome::Run => self.start_cleanup(dialog),
+            },
+            other => self.overlay = other,
+        }
+    }
+
+    /// Asks to remove the marked entries of the view, or the selected one
+    /// when nothing is marked; or explains in the footer why it cannot.
+    /// Build cache records are not removed here.
     fn ask_remove(&mut self) {
+        if !self.cursor(self.view).marked.is_empty() {
+            self.ask_remove_marked();
+            return;
+        }
         let Some(target) = Removable::selected_in(self, self.view) else {
             return;
         };
@@ -503,7 +613,73 @@ impl DockerTab {
                     target.label()
                 )));
             }
-            None => self.overlay = Some(DockerOverlay::ConfirmRemove(target)),
+            None => {
+                self.overlay = Some(DockerOverlay::ConfirmRemove {
+                    target,
+                    question: Question::default(),
+                });
+            }
+        }
+    }
+
+    fn ask_remove_marked(&mut self) {
+        let view = self.view;
+        let marked = &self.cursor(view).marked;
+        let mut plan = CleanupPlan::default();
+        let mut skipped = Vec::new();
+        // In list order, so the dialog reads like the list.
+        for index in 0..self.len(view) {
+            let marked_here = self
+                .key_at(view, index)
+                .is_some_and(|key| marked.contains(&key));
+            let Some(target) = Removable::at(self, view, index).filter(|_| marked_here) else {
+                continue;
+            };
+            if let Some(reason) = target.removal_blocker() {
+                skipped.push(format!("{}: {reason}", target.label()));
+                continue;
+            }
+            match target {
+                Removable::Image(image) => plan.images.push(image),
+                Removable::Container(container) => plan.containers.push(container),
+                Removable::Volume(volume) => plan.volumes.push(volume),
+                Removable::BuildCache { .. } => {}
+            }
+        }
+        if plan.is_empty() {
+            let verb = if view == DockerView::Volumes {
+                "deleted"
+            } else {
+                "removed"
+            };
+            let noun = view.label().to_lowercase();
+            let first = skipped.first().map_or("", String::as_str);
+            self.status = Some(Status::Error(format!(
+                "None of the {} marked {noun} can be {verb}: {first}",
+                skipped.len()
+            )));
+            return;
+        }
+        self.overlay = Some(DockerOverlay::ConfirmMarked {
+            batch: MarkedBatch {
+                view,
+                plan,
+                skipped,
+            },
+            question: Question::default(),
+        });
+    }
+
+    /// Removes the marked entries in the background, like a cleanup.
+    fn start_marked(&mut self, batch: MarkedBatch) {
+        let (title, action) = match batch.view {
+            DockerView::Volumes => ("Delete volumes", "Deleting"),
+            DockerView::Containers => ("Remove containers", "Removing"),
+            _ => ("Remove images", "Removing"),
+        };
+        match CleanupJob::start(batch.plan, title, action) {
+            Ok(job) => self.overlay = Some(DockerOverlay::CleaningUp(job)),
+            Err(e) => self.status = Some(Status::Error(format!("Cannot start the removal: {e}"))),
         }
     }
 
@@ -625,7 +801,7 @@ mod tests {
         tab.containers.selected = 1;
         tab.ask_remove();
         assert!(
-            matches!(&tab.overlay, Some(DockerOverlay::ConfirmRemove(Removable::Container(c))) if c.id == "b")
+            matches!(&tab.overlay, Some(DockerOverlay::ConfirmRemove { target: Removable::Container(c), .. }) if c.id == "b")
         );
     }
 
@@ -670,7 +846,7 @@ mod tests {
             ..DockerTab::default()
         };
         tab.handle_key(KeyEvent::from(KeyCode::Char('p')));
-        let Some(DockerOverlay::ConfirmRemove(target)) = &tab.overlay else {
+        let Some(DockerOverlay::ConfirmRemove { target, .. }) = &tab.overlay else {
             panic!("no confirmation");
         };
         assert!(matches!(
@@ -739,6 +915,87 @@ mod tests {
 
         tab.handle_overlay_key(KeyEvent::from(KeyCode::Esc));
         assert!(tab.overlay.is_none());
+    }
+
+    #[test]
+    fn marked_entries_are_removed_together() {
+        let mut tab = DockerTab {
+            view: DockerView::Containers,
+            snapshot: Some(Snapshot {
+                containers: vec![
+                    container("a", "exited"),
+                    container("b", "running"),
+                    container("c", "created"),
+                    container("d", "exited"),
+                ],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        // Space marks and moves down: marks a, b and c.
+        for _ in 0..3 {
+            tab.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        }
+        assert_eq!(tab.containers.selected, 3);
+        assert_eq!(tab.containers.marked.len(), 3);
+
+        tab.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        let Some(DockerOverlay::ConfirmMarked { batch, .. }) = &tab.overlay else {
+            panic!("no confirmation for the marked containers");
+        };
+        let ids: Vec<_> = batch
+            .plan
+            .containers
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "c"], "the running one is skipped");
+        assert_eq!(batch.skipped, ["c-b: it is running; stop it first"]);
+
+        // Esc in the dialog cancels; Esc outside unmarks.
+        tab.handle_overlay_key(KeyEvent::from(KeyCode::Esc));
+        assert!(tab.overlay.is_none());
+        assert!(tab.clear_marks());
+        assert!(!tab.clear_marks(), "nothing left to unmark");
+    }
+
+    #[test]
+    fn nothing_removable_among_the_marked() {
+        let mut tab = DockerTab {
+            view: DockerView::Containers,
+            snapshot: Some(Snapshot {
+                containers: vec![container("b", "running")],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        tab.handle_key(KeyEvent::from(KeyCode::Char(' ')));
+        tab.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        assert!(tab.overlay.is_none());
+        assert!(matches!(&tab.status, Some(Status::Error(e))
+            if e == "None of the 1 marked containers can be removed: c-b: it is running; stop it first"));
+    }
+
+    #[test]
+    fn enter_confirms_the_focused_button() {
+        let mut tab = DockerTab {
+            view: DockerView::Containers,
+            snapshot: Some(Snapshot {
+                containers: vec![container("a", "exited")],
+                ..Snapshot::default()
+            }),
+            ..DockerTab::default()
+        };
+        tab.handle_key(KeyEvent::from(KeyCode::Char('d')));
+        // Moving the focus to Cancel and pressing Enter closes the dialog.
+        tab.handle_overlay_key(KeyEvent::from(KeyCode::Right));
+        assert!(matches!(
+            tab.overlay,
+            Some(DockerOverlay::ConfirmRemove { .. })
+        ));
+        tab.handle_overlay_key(KeyEvent::from(KeyCode::Enter));
+        assert!(tab.overlay.is_none());
+        assert!(tab.containers().len() == 1, "nothing removed");
     }
 
     #[test]

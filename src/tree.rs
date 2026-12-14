@@ -4,6 +4,7 @@
 //! the tree compact and lets the UI walk both down (children) and up
 //! (parent) without reference counting.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
@@ -183,6 +184,31 @@ impl Tree {
         }
     }
 
+    /// Whether `id` is still reachable from the root, i.e. neither it nor
+    /// a folder above it was detached.
+    pub fn is_attached(&self, id: NodeId) -> bool {
+        let mut current = id;
+        while let Some(parent) = self.node(current).parent {
+            if !self.children(parent).contains(&current) {
+                return false;
+            }
+            current = parent;
+        }
+        current == self.root()
+    }
+
+    /// Whether a folder above `id` is in `set`.
+    pub fn has_ancestor_in(&self, id: NodeId, set: &HashSet<NodeId>) -> bool {
+        let mut current = id;
+        while let Some(parent) = self.node(current).parent {
+            if set.contains(&parent) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
     /// Full filesystem path of a node.
     pub fn path(&self, id: NodeId) -> PathBuf {
         let mut names = Vec::new();
@@ -329,6 +355,21 @@ mod tests {
         // "videos" shrank below "docs", so the root's children were re-sorted.
         assert_eq!(names(&tree, root), ["docs", "videos"]);
         assert_eq!(tree.descendants(root).count(), 6);
+    }
+
+    #[test]
+    fn attachment_and_ancestors() {
+        let mut tree = sample();
+        let photos = tree.children(tree.root())[1];
+        let b = tree.children(photos)[0];
+        assert!(tree.is_attached(b));
+        assert!(tree.has_ancestor_in(b, &HashSet::from([photos])));
+        assert!(!tree.has_ancestor_in(photos, &HashSet::from([photos, b])));
+
+        tree.detach(photos, SizeMode::Apparent);
+        assert!(!tree.is_attached(photos));
+        assert!(!tree.is_attached(b), "detached with its folder");
+        assert!(tree.is_attached(tree.root()));
     }
 
     #[test]

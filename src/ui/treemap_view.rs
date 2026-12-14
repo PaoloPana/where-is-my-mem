@@ -24,6 +24,8 @@ const DIR_COLOR: Color = Color::Rgb(0x70, 0x70, 0x70);
 /// Shown in the gaps between sub-pixel items of a directory.
 const DIR_FILL: Color = Color::Rgb(0x30, 0x30, 0x30);
 const SELECTION: Color = Color::Rgb(0xff, 0xff, 0xff);
+/// Border of marked entries, like the check mark in the list.
+const MARKED: Color = Color::Rgb(0xf0, 0xc8, 0x40);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CacheKey {
@@ -179,9 +181,18 @@ pub fn render(buf: &mut Buffer, area: Area, browser: &mut Browser) {
         .get(browser.selected)
         .copied()
         .unwrap_or_default();
+    let marked: Vec<PixelRect> = browser
+        .entries()
+        .iter()
+        .zip(&cache.entry_rects)
+        .filter(|(id, _)| browser.marked.contains(id))
+        .map(|(_, rect)| *rect)
+        .collect();
     let pixel = |x: usize, y: usize| {
         if selected.on_border(x, y) {
             SELECTION
+        } else if marked.iter().any(|rect| rect.on_border(x, y)) {
+            MARKED
         } else {
             cache.canvas.get(x, y)
         }

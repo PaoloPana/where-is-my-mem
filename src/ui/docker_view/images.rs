@@ -7,13 +7,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Row};
 
 use super::{
-    Column, Listing, age, column, counts_line, display_date, field, render_details, render_list,
-    right, status_span, unix_now, users_list, users_summary,
+    Column, Listing, age, column, counts_line, display_date, field, mark, render_details,
+    render_list, right, status_span, unix_now, users_list, users_summary,
 };
 use crate::app::DockerTab;
 use crate::docker::{Image, ImageStatus};
 use crate::format::{human_count, human_size_decimal};
-use crate::ui::{confirm_hint, truncate_left};
+use crate::ui::truncate_left;
 
 const COLUMNS: [Column; 6] = [
     column("Image", Constraint::Fill(1)),
@@ -51,6 +51,7 @@ pub(super) fn render(
         (s.label(), n, color(s))
     });
     let now = unix_now();
+    let marked = tab.images.marked.clone();
     render_list(
         frame,
         table,
@@ -66,7 +67,7 @@ pub(super) fn render(
                 .iter()
                 .map(|image| {
                     Row::new(vec![
-                        Cell::from(name_line(image)),
+                        Cell::from(mark(name_line(image), marked.contains(&image.id))),
                         Cell::from(image.short_id().to_owned()),
                         Cell::from(age(image.created.as_deref(), now)),
                         Cell::from(Line::from(human_size_decimal(image.size)).right_aligned()),
@@ -164,8 +165,6 @@ pub(super) fn confirm_lines(image: &Image, text_width: usize) -> Vec<Line<'stati
         Line::default(),
         Line::from("Layers shared with other images stay on disk.").dim(),
         Line::from("To get it back, pull or build it again.").dim(),
-        Line::default(),
-        confirm_hint("remove"),
     ]);
     lines
 }

@@ -1,14 +1,16 @@
 //! Application state and the event loop.
 
 mod cleanup;
+mod dialog;
 mod disk;
 mod docker;
 mod list;
 mod mouse;
 
 pub use cleanup::{CleanupDialog, CleanupJob};
-pub use disk::{Browser, Overlay};
-pub use docker::{DockerOverlay, DockerTab, DockerView, Removable};
+pub use dialog::{Answer, Question};
+pub use disk::{Browser, Overlay, TrashItem};
+pub use docker::{DockerOverlay, DockerTab, DockerView, MarkedBatch, Removable};
 pub use list::ListCursor;
 
 use std::io;
@@ -230,6 +232,8 @@ impl App {
             return;
         }
         match key.code {
+            // Esc first unmarks what is marked in the tab; with nothing marked it quits.
+            KeyCode::Esc if self.clear_marks() => {}
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Tab | KeyCode::BackTab => self.switch_to(match self.tab {
                 Tab::Disk => Tab::Docker,
@@ -245,9 +249,23 @@ impl App {
         }
     }
 
+    /// Unmarks everything in the active tab; false if nothing was marked.
+    fn clear_marks(&mut self) -> bool {
+        match (self.tab, &mut self.phase, &mut self.docker) {
+            (Tab::Disk, Phase::Browsing(browser), _) => browser.clear_marks(),
+            (Tab::Docker, _, Some(docker)) => docker.clear_marks(),
+            _ => false,
+        }
+    }
+
     fn handle_mouse(&mut self, mouse: MouseEvent) {
-        // Dialogs answer only to the keyboard: a stray click must not confirm one.
+        // An open dialog only answers clicks on its own buttons and options.
         if self.dialog_open() {
+            match (self.tab, &mut self.phase, &mut self.docker) {
+                (Tab::Disk, Phase::Browsing(browser), _) => browser.handle_overlay_mouse(mouse),
+                (Tab::Docker, _, Some(docker)) => docker.handle_overlay_mouse(mouse),
+                _ => {}
+            }
             return;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left) {

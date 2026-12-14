@@ -7,13 +7,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Row};
 
 use super::{
-    Column, Listing, age, column, counts_line, display_date, field, render_details, render_list,
-    right, status_span, unix_now,
+    Column, Listing, age, column, counts_line, display_date, field, mark, render_details,
+    render_list, right, status_span, unix_now,
 };
 use crate::app::DockerTab;
 use crate::docker::{Container, Mount, is_anonymous_name, parse_rfc3339, short_id};
 use crate::format::{human_count, human_duration, human_size_decimal};
-use crate::ui::{confirm_hint, truncate_left};
+use crate::ui::truncate_left;
 
 const COLUMNS: [Column; 6] = [
     column("Container", Constraint::Fill(1)),
@@ -48,6 +48,7 @@ pub(super) fn render(
         ("stopped", containers.len() - running, Color::Yellow),
     ];
     let now = unix_now();
+    let marked = tab.containers.marked.clone();
     render_list(
         frame,
         table,
@@ -64,7 +65,10 @@ pub(super) fn render(
                 .map(|container| {
                     let volumes = container.volumes().count();
                     Row::new(vec![
-                        Cell::from(container.name.clone()),
+                        Cell::from(mark(
+                            Line::from(container.name.clone()),
+                            marked.contains(&container.id),
+                        )),
                         Cell::from(container.image.clone()),
                         Cell::from(status_span(&container.state, color(&container.state))),
                         Cell::from(since(container, now)),
@@ -213,7 +217,6 @@ pub(super) fn confirm_lines(container: &Container, text_width: usize) -> Vec<Lin
     if !volumes.is_empty() {
         lines.push(Line::from(format!("Its volumes stay: {}.", volumes.join(", "))).dim());
     }
-    lines.extend([Line::default(), confirm_hint("remove")]);
     lines
 }
 
@@ -290,7 +293,7 @@ mod tests {
             lines[6],
             "Its volumes stay: appdata, aaaaaaaaaaaa (anonymous)."
         );
-        assert!(lines.last().unwrap().contains("remove"));
+        assert_eq!(lines.len(), 7);
 
         c.mounts.clear();
         let lines: Vec<String> = confirm_lines(&c, 70).iter().map(text).collect();

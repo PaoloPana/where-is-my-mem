@@ -25,7 +25,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState};
 
-use crate::app::{App, Browser, Overlay, Phase, ScanJob, Status, Tab};
+use crate::app::{Answer, App, Browser, Overlay, Phase, Question, ScanJob, Status, Tab, TrashItem};
 use crate::extensions::OTHER_COLOR;
 use crate::format::{human_count, human_size, percent};
 use crate::scan::EntryKind;
@@ -203,7 +203,11 @@ fn path_crumbs(browser: &Browser) -> Vec<(String, NodeId)> {
 fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let total = browser.tree.node(browser.current).size(browser.mode);
     let count = browser.entries().len();
-    let block = Block::bordered().title(" Folder ").title_bottom(
+    let title = match browser.marked.len() {
+        0 => " Folder ".to_owned(),
+        n => format!(" Folder · {n} marked "),
+    };
+    let block = Block::bordered().title(title).title_bottom(
         Line::from(format!(" {}/{} ", (browser.selected + 1).min(count), count)).right_aligned(),
     );
 
@@ -236,6 +240,15 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
                 Span::styled("■ ", Style::new().fg(OTHER_COLOR)),
                 Span::raw(name).italic(),
             ),
+        };
+        // Marked entries trade their type marker for a check mark.
+        let (marker, label) = if browser.marked.contains(&id) {
+            (
+                Span::styled("✓ ", Style::new().fg(Color::Yellow).bold()),
+                label.patch_style(Style::new().fg(Color::Yellow)),
+            )
+        } else {
+            (marker, label)
         };
         let share = percent(size, total);
         Row::new(vec![
@@ -345,6 +358,7 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
                 ("⏎/→", "open"),
                 ("⌫/←", "up"),
                 ("a", "size mode"),
+                ("space", "mark"),
                 ("d", "trash"),
             ];
             if has_tabs {
@@ -378,46 +392,96 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
 }
 
 /// Draws the open dialog, if any, centred over the screen.
-fn render_overlay(frame: &mut Frame, browser: &Browser) {
-    let Some(overlay) = &browser.overlay else {
-        return;
-    };
+fn render_overlay(frame: &mut Frame, browser: &mut Browser) {
     let text_width = dialog_text_width(frame.area());
-    let lines = match overlay {
-        Overlay::ConfirmTrash { id, path } => {
-            let node = browser.tree.node(*id);
-            let size = human_size(node.size(browser.mode));
-            let (what, details) = if node.is_dir() {
-                (
-                    "this folder",
-                    format!("{size} · {} files", human_count(node.files)),
-                )
-            } else {
-                ("this file", size)
+    let lines = match &browser.overlay {
+        Some(Overlay::ConfirmTrash { items, .. }) => trash_lines(browser, items, text_width),
+        Some(Overlay::Trashing(job)) => {
+            let done = job.done();
+            let progress = match job.items.len() {
+                1 => String::new(),
+                total => format!(" {} of {total}", (done + 1).min(total)),
             };
-            vec![
-                Line::from(format!("Move {what} to the trash?")).bold(),
+            let current = job.items.get(done).or(job.items.last());
+            let path = current.map_or_else(String::new, |item| item.path.display().to_string());
+            let lines = vec![
+                Line::from(format!(
+                    "{} Moving to the trash…{progress}",
+                    spinner(job.started.elapsed())
+                ))
+                .bold(),
                 Line::default(),
-                Line::from(truncate_left(&path.display().to_string(), text_width)),
-                Line::from(details).dim(),
-                Line::default(),
-                Line::from("Disk space is freed when the trash is emptied.").dim(),
-                Line::default(),
-                confirm_hint("move to trash"),
-            ]
+                Line::from(truncate_left(&path, text_width)),
+            ];
+            render_dialog(frame, "Move to trash", lines);
+            return;
         }
-        Overlay::Trashing(job) => vec![
-            Line::from(format!(
-                "{} Moving to the trash…",
-                spinner(job.started.elapsed())
-            ))
-            .bold(),
-            Line::default(),
-            Line::from(truncate_left(&job.path.display().to_string(), text_width)),
-        ],
+        None => return,
     };
+    if let Some(Overlay::ConfirmTrash { question, .. }) = &mut browser.overlay {
+        render_question(frame, "Move to trash", lines, question, "Move to trash");
+    }
+}
 
-    render_dialog(frame, "Move to trash", lines);
+/// Most paths listed when several entries go to the trash.
+const DIALOG_PATHS: usize = 5;
+
+/// What the trash confirmation says about `items`.
+fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec<Line<'static>> {
+    let note = Line::from("Disk space is freed when the trash is emptied.").dim();
+    if let [item] = items {
+        let node = browser.tree.node(item.id);
+        let size = human_size(node.size(browser.mode));
+        let (what, details) = if node.is_dir() {
+            (
+                "this folder",
+                format!("{size} · {} files", human_count(node.files)),
+            )
+        } else {
+            ("this file", size)
+        };
+        return vec![
+            Line::from(format!("Move {what} to the trash?")).bold(),
+            Line::default(),
+            Line::from(truncate_left(&item.path.display().to_string(), text_width)),
+            Line::from(details).dim(),
+            Line::default(),
+            note,
+        ];
+    }
+
+    let mut lines = vec![
+        Line::from(format!("Move {} marked items to the trash?", items.len())).bold(),
+        Line::default(),
+    ];
+    for item in items.iter().take(DIALOG_PATHS) {
+        lines.push(Line::from(truncate_left(
+            &item.path.display().to_string(),
+            text_width,
+        )));
+    }
+    if items.len() > DIALOG_PATHS {
+        lines.push(Line::from(format!("and {} more", items.len() - DIALOG_PATHS)).dim());
+    }
+    let size: u64 = items
+        .iter()
+        .map(|item| browser.tree.node(item.id).size(browser.mode))
+        .sum();
+    let files: u64 = items
+        .iter()
+        .map(|item| browser.tree.node(item.id).files)
+        .sum();
+    lines.extend([
+        Line::from(format!(
+            "{} · {} files in all",
+            human_size(size),
+            human_count(files)
+        ))
+        .dim(),
+        Line::default(),
+        note,
+    ]);
+    lines
 }
 
 const DIALOG_MAX_WIDTH: u16 = 76;
@@ -432,8 +496,9 @@ fn dialog_text_width(screen: Rect) -> usize {
         .saturating_sub(4) as usize
 }
 
-/// Draws a dialog box holding `lines`, centred over the whole screen.
-fn render_dialog(frame: &mut Frame, title: &str, lines: Vec<Line>) {
+/// Draws a dialog box holding `lines`, centred over the whole screen, and
+/// returns where it is.
+fn render_dialog(frame: &mut Frame, title: &str, lines: Vec<Line>) -> Rect {
     let width = frame.area().width.saturating_sub(4).min(DIALOG_MAX_WIDTH);
     // Two rows of border and two of padding around the text.
     let area = centered(frame.area(), width, lines.len() as u16 + 4);
@@ -443,16 +508,66 @@ fn render_dialog(frame: &mut Frame, title: &str, lines: Vec<Line>) {
         .padding(Padding::uniform(1));
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block), area);
+    area
 }
 
-/// The last line of a confirmation dialog.
-fn confirm_hint(action: &str) -> Line<'static> {
-    Line::from(vec![
-        key_hint("y"),
-        Span::raw(format!(" {action}    ")),
-        key_hint("any other key"),
-        Span::raw(" cancel"),
-    ])
+/// The first text row and column of a dialog drawn at `area`: inside its
+/// border and padding.
+fn dialog_text_origin(area: Rect) -> (u16, u16) {
+    (area.x + 2, area.y + 2)
+}
+
+/// Draws a confirmation: `lines`, then the confirm and cancel buttons with
+/// the focused one highlighted, and records where the buttons are for the
+/// mouse. Returns the dialog's area.
+fn render_question(
+    frame: &mut Frame,
+    title: &str,
+    mut lines: Vec<Line<'static>>,
+    question: &mut Question,
+    confirm: &str,
+) -> Rect {
+    let (buttons, answers) = button_line(question.focus, confirm);
+    let widths: Vec<usize> = buttons.spans.iter().map(Span::width).collect();
+    lines.push(Line::default());
+    lines.push(buttons);
+    let button_row = (lines.len() - 1) as u16;
+    let area = render_dialog(frame, title, lines);
+
+    let (x, y) = dialog_text_origin(area);
+    // A screen too small to show the buttons leaves nothing to click.
+    question.buttons = if y + button_row < area.bottom().saturating_sub(2) {
+        let row = Rect::new(x, y + button_row, area.width.saturating_sub(4), 1);
+        layout_hitboxes(row, &widths)
+            .into_iter()
+            .zip(answers)
+            .filter_map(|(area, answer)| Some((area, answer?)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    area
+}
+
+/// `[ Remove ]  [ Cancel ]` with the focused button highlighted, and the
+/// answer each span gives when clicked.
+fn button_line(focus: Answer, confirm: &str) -> (Line<'static>, Vec<Option<Answer>>) {
+    let button = |label: &str, answer: Answer| {
+        let text = format!("[ {label} ]");
+        if answer == focus {
+            Span::styled(text, Style::new().fg(Color::Black).bg(Color::Yellow).bold())
+        } else {
+            Span::raw(text)
+        }
+    };
+    let spans = vec![
+        button(confirm, Answer::Confirm),
+        Span::raw("  "),
+        button("Cancel", Answer::Cancel),
+        Span::raw("   enter chooses · ←→ switch").dim(),
+    ];
+    let answers = vec![Some(Answer::Confirm), None, Some(Answer::Cancel), None];
+    (Line::from(spans), answers)
 }
 
 /// A footer line reporting how the last action went.
@@ -552,7 +667,8 @@ fn bar(fraction: f64, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        bar, centered, layout_hitboxes, rows_below_header, scroll_into_view, truncate_left,
+        Answer, bar, button_line, centered, layout_hitboxes, rows_below_header, scroll_into_view,
+        truncate_left,
     };
     use ratatui::layout::Rect;
 
@@ -600,6 +716,18 @@ mod tests {
                 Rect::new(15, 0, 0, 1),
             ]
         );
+    }
+
+    #[test]
+    fn buttons_highlight_the_focus() {
+        let (line, answers) = button_line(Answer::Confirm, "Remove");
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with("[ Remove ]  [ Cancel ]"));
+        assert_eq!(answers[0], Some(Answer::Confirm));
+        assert_eq!(answers[2], Some(Answer::Cancel));
+        assert_ne!(line.spans[0].style, line.spans[2].style);
+        let (line, _) = button_line(Answer::Cancel, "Remove");
+        assert_eq!(line.spans[0].style, ratatui::style::Style::default());
     }
 
     #[test]
