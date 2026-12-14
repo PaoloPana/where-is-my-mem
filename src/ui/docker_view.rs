@@ -14,6 +14,7 @@
 //! confirmation is drawn on top.
 
 mod build_cache;
+mod cleanup;
 mod containers;
 mod images;
 mod volumes;
@@ -32,7 +33,7 @@ use super::{
     scroll_into_view, spinner, status_line, truncate_left,
 };
 use crate::app::{DockerOverlay, DockerTab, DockerView, ListCursor, Removable};
-use crate::docker::{Container, parse_rfc3339};
+use crate::docker::{CleanupOption, Container, parse_rfc3339};
 use crate::format::{human_age, human_count, human_size_decimal};
 
 /// Rows of the details panel, borders included.
@@ -344,7 +345,12 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
                 DockerView::Volumes => keys.push(("d", "delete")),
                 DockerView::BuildCache => keys.push(("p", "prune")),
             }
-            keys.extend([("r", "refresh"), ("⇥", "disk"), ("q", "quit")]);
+            keys.extend([
+                ("c", "clean up"),
+                ("r", "refresh"),
+                ("⇥", "disk"),
+                ("q", "quit"),
+            ]);
             key_hints(&keys)
         }
     };
@@ -387,6 +393,15 @@ fn render_overlay(frame: &mut Frame, tab: &DockerTab) {
             ];
             (title, lines)
         }
+        DockerOverlay::Cleanup(dialog) => {
+            // Each option counts what it would remove with the others as ticked.
+            let counts = CleanupOption::ALL.map(|option| {
+                tab.cleanup_plan(dialog.selection.with(option, true))
+                    .count_and_size(option)
+            });
+            ("Clean up Docker", cleanup::dialog_lines(dialog, counts))
+        }
+        DockerOverlay::CleaningUp(job) => ("Clean up Docker", cleanup::progress_lines(job)),
     };
     render_dialog(frame, title, lines);
 }

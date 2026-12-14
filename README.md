@@ -95,6 +95,7 @@ Options:
 | `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
 | `d` / `Delete`         | Remove the selected image or stopped container, or delete the selected unused volume (asks for confirmation) |
 | `p`                    | In Build cache: prune the reclaimable records (asks for confirmation) |
+| `c`                    | Clean up: remove unused images, stopped containers and unattached volumes in bulk (choose in a dialog) |
 | `r`                    | Read everything from Docker again                       |
 
 | Mouse                          | Action                                         |
@@ -175,6 +176,24 @@ Docker reclaimed. `--all` is not used: it also drops the shared records, which f
 nothing while their images exist and only makes the next builds slower. Once such an
 image is removed, its records become reclaimable and the next prune takes them.
 
+**Cleaning up** (`c`, from any view) removes in bulk what you tick in a dialog:
+
+1. all unused images;
+2. all stopped containers;
+3. all volumes no container uses.
+
+Nothing is ticked at first. Move with `↑` `↓`, tick with space or the option's number,
+run with `y`; `Esc`, `n` or `q` cancel. Each option shows how many entries it would
+remove and their size, updated as you tick: with the stopped containers ticked, the
+images and volumes that only those containers use count as freed too, as with
+`docker system prune`. When volumes are ticked the dialog warns that their data is
+deleted for good.
+
+The cleanup removes exactly the entries the dialog counted, one by one, containers first,
+then images, then volumes, with the same commands and the same rules as the single
+removals: no `--force`, so whatever got used again meanwhile is refused by Docker and the
+rest goes on. The footer then sums up what was removed and the first failure, if any.
+
 ## How it works
 
 ```text
@@ -183,7 +202,8 @@ src/
 ├── app/
 │   ├── mod.rs           app state, tabs, event loop, disk scan in the background
 │   ├── disk.rs          disk tab: navigation, size modes, move to trash
-│   ├── docker.rs        Docker tab: views, background loading, image removal
+│   ├── docker.rs        Docker tab: views, background loading, removals
+│   ├── cleanup.rs       the cleanup dialog and its background job
 │   ├── list.rs          selection and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → recursive ScanNode tree
@@ -195,13 +215,14 @@ src/
 │   ├── image.rs         images, their status, removal
 │   ├── container.rs     containers, with sizes and mounts
 │   ├── volume.rs        volumes and who mounts them
-│   └── build_cache.rs   build cache records
+│   ├── build_cache.rs   build cache records
+│   └── cleanup.rs       what a cleanup removes, and running it
 ├── format.rs            human-readable sizes, counts and ages
 └── ui/
     ├── mod.rs           tab bar, disk tab layout, dialogs, shared helpers
     ├── treemap_view.rs  paints the treemap with half-block "pixels"
     ├── docker_view.rs   Docker tab: views bar, shared table and details, dialog
-    └── docker_view/     one file per view: images, containers, volumes, build cache
+    └── docker_view/     one file per view, and the cleanup dialog
 ```
 
 - **Scanning** runs on a background thread with a dedicated rayon pool: each folder is
@@ -256,6 +277,7 @@ cargo clippy --all-targets
 - [x] Docker tab: containers, volumes and build cache
 - [x] Docker tab: remove stopped containers and unused volumes
 - [x] Docker tab: prune the build cache
+- [x] Docker tab: bulk cleanup of unused images, stopped containers and unattached volumes
 - [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder

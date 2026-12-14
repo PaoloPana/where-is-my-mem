@@ -1,10 +1,12 @@
 //! Application state and the event loop.
 
+mod cleanup;
 mod disk;
 mod docker;
 mod list;
 mod mouse;
 
+pub use cleanup::{CleanupDialog, CleanupJob};
 pub use disk::{Browser, Overlay};
 pub use docker::{DockerOverlay, DockerTab, DockerView, Removable};
 pub use list::ListCursor;

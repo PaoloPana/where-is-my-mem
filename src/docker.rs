@@ -11,11 +11,13 @@
 //! those are parsed back into bytes.
 
 mod build_cache;
+mod cleanup;
 mod container;
 mod image;
 mod volume;
 
 pub use build_cache::{CacheRecord, CacheStatus, prune_build_cache};
+pub use cleanup::{CleanupOption, CleanupPlan, CleanupReport, Selection, run_cleanup};
 pub use container::{Container, Mount, remove_container};
 pub use image::{Image, ImageStatus, remove_image};
 pub use volume::{Volume, VolumeStatus, is_anonymous_name, remove_volume};
