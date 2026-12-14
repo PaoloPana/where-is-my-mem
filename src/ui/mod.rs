@@ -207,7 +207,7 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
             EntryKind::File => (
                 Span::styled(
                     "■ ",
-                    Style::new().fg(browser.extensions.color_for(&node.name)),
+                    Style::new().fg(browser.extensions.color_for(node.name)),
                 ),
                 Span::raw(name),
             ),

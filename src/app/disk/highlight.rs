@@ -98,7 +98,7 @@ impl Browser {
             ));
             return;
         }
-        let ext = extension_of(&node.name);
+        let ext = extension_of(node.name);
         if self.highlight.as_deref() == Some(ext.as_str()) {
             self.set_highlight(None);
         } else {

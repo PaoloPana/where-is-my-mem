@@ -413,7 +413,7 @@ cargo fmt --check
 - [x] Highlight in the treemap all files of the selected extension
 - [x] Mouse support: click, double click, wheel, path and tabs
 - [x] Group versioned names (`libfoo.so.1.2`) under their real extension
-- [ ] Lower memory per node for very large disks
+- [x] Lower memory per node for very large disks
 - [ ] Progress bar while the disk scan runs (or an animation on the folders being scanned)
 - [ ] Settings dialog (size mode, move to the trash or delete directly, …), saved locally
 - [ ] Standard actions on the F1–F12 keys
