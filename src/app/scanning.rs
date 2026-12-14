@@ -30,7 +30,12 @@ const BUDGET: Duration = Duration::from_millis(30);
 /// Where the scan of the disk tab is.
 pub enum ScanState {
     Running(ScanJob),
-    Done { time: Duration, errors: u64 },
+    /// The scan is over; it found `entries` entries.
+    Done {
+        time: Duration,
+        errors: u64,
+        entries: u64,
+    },
 }
 
 enum ScanEvent {
@@ -72,6 +77,14 @@ impl ScanJob {
         let scanner =
             Scanner::new(root, opts).with_context(|| format!("cannot scan {}", root.display()))?;
         let tree = Tree::new(scanner.root_entry(), root.to_path_buf());
+        let job = ScanJob::spawn(scanner, tree.root(), threads)?;
+        Ok((tree, job))
+    }
+
+    /// Runs `scanner` on background threads; its listings go below the
+    /// folder `into`, which must be empty: the whole tree's root at first,
+    /// or a folder that is read again.
+    pub fn spawn(scanner: Scanner, into: NodeId, threads: Option<usize>) -> Result<Self> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads.unwrap_or(0))
             .stack_size(SCAN_STACK_SIZE)
@@ -97,18 +110,14 @@ impl ScanJob {
             })
             .context("cannot start scan thread")?;
 
-        let grafter = Grafter::new(&tree);
-        Ok((
-            tree,
-            ScanJob {
-                progress,
-                started: Instant::now(),
-                rx,
-                grafter,
-                last_refresh: None,
-                behind: false,
-            },
-        ))
+        Ok(ScanJob {
+            progress,
+            started: Instant::now(),
+            rx,
+            grafter: Grafter::new(into),
+            last_refresh: None,
+            behind: false,
+        })
     }
 
     pub fn errors(&self) -> u64 {
@@ -169,9 +178,10 @@ struct Grafter {
 }
 
 impl Grafter {
-    fn new(tree: &Tree) -> Self {
+    /// Adds the root's listing to the folder `root`.
+    fn new(root: NodeId) -> Self {
         let mut dirs = vec![None; DirToken::ROOT.index() + 1];
-        dirs[DirToken::ROOT.index()] = Some(tree.root());
+        dirs[DirToken::ROOT.index()] = Some(root);
         Grafter { dirs }
     }
 
@@ -191,11 +201,15 @@ impl Grafter {
         if self.dirs.len() < end {
             self.dirs.resize(end, None);
         }
-        for id in tree.add_children(parent, listing.entries) {
+        let ids: Vec<NodeId> = tree.add_children(parent, listing.entries).collect();
+        for &id in &ids {
             if tree.node(id).is_dir() {
                 self.dirs[token] = Some(id);
                 token += 1;
             }
+        }
+        for link in &listing.links {
+            tree.add_link(ids[link.index], link);
         }
     }
 }
@@ -226,13 +240,14 @@ mod tests {
             dir: DirToken::for_tests(dir),
             entries,
             first_subdir: DirToken::for_tests(first_subdir),
+            links: Vec::new(),
         }
     }
 
     #[test]
     fn listings_find_their_folder_in_any_order() {
         let mut tree = Tree::new(entry("/r", EntryKind::Dir, 0), PathBuf::from("/r"));
-        let mut grafter = Grafter::new(&tree);
+        let mut grafter = Grafter::new(tree.root());
         // The root announces folders 1 and 2; folder 2 then announces 4 and
         // folder 1 announces 3, each in parallel, and 4's listing arrives
         // before 3's.

@@ -3,13 +3,16 @@
 //! Nodes live in one `Vec` and refer to each other by [`NodeId`], which keeps
 //! the tree compact and lets the UI walk both down (children) and up
 //! (parent) without reference counting. Nodes are only ever appended, so a
-//! `NodeId` keeps naming the same entry while the tree grows.
+//! `NodeId` keeps naming the same entry while the tree grows. Entries that
+//! leave the tree (moved to the trash, or replaced by a rescan) are only
+//! detached: they stay in the arena, unreachable from the root.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::scan::{Entry, EntryKind};
+use crate::links::HardLinks;
+use crate::scan::{Entry, EntryKind, HardLink, LinkKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(u32);
@@ -97,6 +100,8 @@ pub struct Tree {
     /// Folders whose contents changed since the last sort: their children
     /// may be out of order. Always holds every folder above one it holds.
     grown: HashSet<NodeId>,
+    /// The names of files with several hard links.
+    links: HardLinks,
 }
 
 impl Tree {
@@ -106,6 +111,7 @@ impl Tree {
             nodes: vec![Node::new(root, None)],
             root_path,
             grown: HashSet::new(),
+            links: HardLinks::default(),
         }
     }
 
@@ -143,6 +149,82 @@ impl Tree {
             ancestor = node.parent;
         }
         added
+    }
+
+    /// Records that the file `id` is the name `link` describes, among
+    /// those of a file with several hard links.
+    pub fn add_link(&mut self, id: NodeId, link: &HardLink) {
+        self.links.add(id, link);
+    }
+
+    /// Empties the folder `id` so that it can be read again: its entries
+    /// are detached, their sizes are subtracted from it and every folder
+    /// above, and its own size becomes `apparent` and `disk`, as just read.
+    /// The folders above are re-sorted by the next [`Tree::sort_grown`].
+    ///
+    /// Returns the files with several hard links whose size was counted
+    /// below `id`: once the folder is read again, [`Tree::settle_links`]
+    /// gives it to a remaining name if no new one took it.
+    pub fn clear(&mut self, id: NodeId, apparent: u64, disk: u64) -> Vec<LinkKey> {
+        let orphans = self.forget_links_below(id);
+        // Detached nodes keep their parent, but are no longer its children.
+        self.nodes[id.index()].children.clear();
+        self.resize(id, apparent, disk, 0);
+        orphans
+    }
+
+    /// Gives the size of each file in `orphans` that no name carries any
+    /// more to one of its remaining names, and adds it to the folders
+    /// above. Returns those names: the extension statistics count their
+    /// size again.
+    pub fn settle_links(&mut self, orphans: Vec<LinkKey>) -> Vec<NodeId> {
+        if orphans.is_empty() {
+            return Vec::new();
+        }
+        let revived = self.links.settle(orphans);
+        revived
+            .into_iter()
+            .map(|(id, apparent, disk)| {
+                self.resize(id, apparent, disk, 1);
+                id
+            })
+            .collect()
+    }
+
+    /// The files with several hard links counted at a name outside the
+    /// folder `id`: a scan of `id` must not count them again.
+    pub fn links_counted_outside(&self, id: NodeId) -> HashSet<LinkKey> {
+        self.links.counted_where(|name| !self.is_within(name, id))
+    }
+
+    /// Forgets the hard-linked names in `id` and below, which leave the
+    /// tree, and returns the files whose size went with them.
+    fn forget_links_below(&mut self, id: NodeId) -> Vec<LinkKey> {
+        if self.links.is_empty() {
+            return Vec::new();
+        }
+        let below: Vec<NodeId> = self.descendants(id).collect();
+        self.links.forget(below)
+    }
+
+    /// Sets the sizes and file count of `id`, including what is below it,
+    /// and applies the difference to every folder above, which are then
+    /// re-sorted by the next [`Tree::sort_grown`].
+    fn resize(&mut self, id: NodeId, apparent: u64, disk: u64, files: u64) {
+        let node = &self.nodes[id.index()];
+        let old = (node.apparent, node.disk, node.files);
+        let mut current = Some(id);
+        while let Some(at) = current {
+            let node = &mut self.nodes[at.index()];
+            // Every folder above holds `old`, so nothing underflows.
+            node.apparent = node.apparent - old.0 + apparent;
+            node.disk = node.disk - old.1 + disk;
+            node.files = node.files - old.2 + files;
+            if node.is_dir() {
+                self.grown.insert(at);
+            }
+            current = node.parent;
+        }
     }
 
     /// Whether entries were added in `id` or below it since the last sort.
@@ -210,11 +292,14 @@ impl Tree {
     /// ancestors are re-sorted among their siblings.
     ///
     /// The nodes stay in the arena but are no longer reachable from the
-    /// root. The root itself cannot be detached.
-    pub fn detach(&mut self, id: NodeId, mode: SizeMode) {
+    /// root. The root itself cannot be detached. Returns the files with
+    /// several hard links whose size went with the subtree, for
+    /// [`Tree::settle_links`].
+    pub fn detach(&mut self, id: NodeId, mode: SizeMode) -> Vec<LinkKey> {
         let Some(parent) = self.node(id).parent else {
-            return;
+            return Vec::new();
         };
+        let orphans = self.forget_links_below(id);
         let (apparent, disk, files) = {
             let node = self.node(id);
             (node.apparent, node.disk, node.files)
@@ -232,6 +317,7 @@ impl Tree {
                 self.sort_children(grandparent, mode);
             }
         }
+        orphans
     }
 
     /// Whether `id` is still reachable from the root, i.e. neither it nor
@@ -245,6 +331,52 @@ impl Tree {
             current = parent;
         }
         current == self.root()
+    }
+
+    /// Whether `id` is `folder` or below it.
+    pub fn is_within(&self, id: NodeId, folder: NodeId) -> bool {
+        let mut current = Some(id);
+        while let Some(at) = current {
+            if at == folder {
+                return true;
+            }
+            current = self.node(at).parent;
+        }
+        false
+    }
+
+    /// The entry of folder `id` named `name`, if any.
+    pub fn child_named(&self, id: NodeId, name: &OsStr) -> Option<NodeId> {
+        self.children(id)
+            .iter()
+            .copied()
+            .find(|&child| *self.node(child).name == *name)
+    }
+
+    /// The names leading from `folder` down to `id`, which must be below
+    /// it; empty for `folder` itself, `None` if `id` is not within it.
+    pub fn names_below(&self, folder: NodeId, id: NodeId) -> Option<Vec<OsString>> {
+        let mut names = Vec::new();
+        let mut current = id;
+        while current != folder {
+            names.push(self.node(current).name.to_os_string());
+            current = self.node(current).parent?;
+        }
+        names.reverse();
+        Some(names)
+    }
+
+    /// Follows `names` down from `folder` as far as the tree goes. Returns
+    /// the deepest node reached and how many names led to it.
+    pub fn follow(&self, folder: NodeId, names: &[OsString]) -> (NodeId, usize) {
+        let mut current = folder;
+        for (depth, name) in names.iter().enumerate() {
+            match self.child_named(current, name) {
+                Some(child) => current = child,
+                None => return (current, depth),
+            }
+        }
+        (current, names.len())
     }
 
     /// Whether a folder above `id` is in `set`.
@@ -493,6 +625,129 @@ mod tests {
         let grown = order(&tree);
         tree.sort(SizeMode::Apparent);
         assert_eq!(grown, order(&tree));
+    }
+
+    #[test]
+    fn clearing_a_folder_takes_its_entries_off_every_folder_above() {
+        let scan = dir(
+            "/data",
+            vec![
+                dir(
+                    "videos",
+                    vec![
+                        file("big.mp4", 9000, 9000),
+                        dir("clips", vec![file("c.mp4", 500, 500)]),
+                    ],
+                ),
+                dir("docs", vec![file("a.pdf", 3000, 3000)]),
+            ],
+        );
+        let mut tree = build(scan, SizeMode::Disk);
+        let root = tree.root();
+        let videos = tree.children(root)[0];
+        let clips = tree.children(videos)[1];
+        let c = tree.children(clips)[0];
+
+        // The folder's own entry now takes 7 bytes.
+        let orphans = tree.clear(videos, 7, 7);
+        assert!(orphans.is_empty());
+        assert!(tree.children(videos).is_empty());
+        assert_eq!(tree.node(videos).disk, 7);
+        assert_eq!(tree.node(videos).files, 0);
+        assert_eq!(tree.node(root).disk, 3007);
+        assert_eq!(tree.node(root).files, 1);
+        assert!(!tree.is_attached(clips) && !tree.is_attached(c));
+        assert!(tree.is_attached(videos), "the folder keeps its node");
+        assert!(tree.has_grown(videos) && tree.has_grown(root));
+        tree.sort_grown(SizeMode::Disk);
+        assert_eq!(names(&tree, root), ["docs", "videos"]);
+
+        // Read again, it fills like the first time.
+        let entry = |name: &str, kind, size| Entry {
+            name: name.into(),
+            kind,
+            apparent: size,
+            disk: size,
+        };
+        let added: Vec<_> = tree
+            .add_children(
+                videos,
+                vec![
+                    entry("clips", EntryKind::Dir, 0),
+                    entry("new.mp4", EntryKind::File, 4000),
+                ],
+            )
+            .collect();
+        tree.add_children(added[0], vec![entry("c.mp4", EntryKind::File, 500)])
+            .for_each(drop);
+        tree.sort_grown(SizeMode::Disk);
+        assert_eq!(names(&tree, root), ["videos", "docs"]);
+        assert_eq!(names(&tree, videos), ["new.mp4", "clips"]);
+        assert_eq!(tree.node(root).disk, 7507);
+        assert_eq!(tree.node(root).files, 3);
+        let path = [OsString::from("clips"), OsString::from("c.mp4")];
+        let (found, depth) = tree.follow(videos, &path);
+        assert_eq!(depth, 2);
+        assert_ne!(found, c, "a new node for the same path");
+        assert_eq!(tree.names_below(videos, found).unwrap(), path);
+        assert_eq!(tree.names_below(clips, found), None);
+    }
+
+    #[test]
+    fn the_root_can_be_cleared() {
+        let mut tree = sample();
+        tree.clear(tree.root(), 1, 2);
+        let root = tree.node(tree.root());
+        assert_eq!((root.apparent, root.disk, root.files), (1, 2, 0));
+        assert_eq!(tree.descendants(tree.root()).count(), 1);
+    }
+
+    #[test]
+    fn a_hard_linked_size_moves_to_a_name_left_in_the_tree() {
+        let mut tree = build(
+            dir("/data", vec![dir("a", vec![]), dir("b", vec![])]),
+            SizeMode::Disk,
+        );
+        let root = tree.root();
+        let (a, b) = (tree.children(root)[0], tree.children(root)[1]);
+        let key = LinkKey { dev: 1, ino: 2 };
+        let add_name = |tree: &mut Tree, folder, counted: bool| {
+            let size = if counted { 800 } else { 0 };
+            let entry = Entry {
+                name: "f.bin".into(),
+                kind: EntryKind::File,
+                apparent: size,
+                disk: size,
+            };
+            let id = tree.add_children(folder, vec![entry]).next().unwrap();
+            let link = HardLink {
+                index: 0,
+                key,
+                apparent: 800,
+                disk: 800,
+                counted,
+            };
+            tree.add_link(id, &link);
+        };
+        add_name(&mut tree, a, true);
+        add_name(&mut tree, b, false);
+        assert_eq!(tree.node(root).disk, 800);
+        assert_eq!(tree.links_counted_outside(a), HashSet::new());
+        assert_eq!(tree.links_counted_outside(b), HashSet::from([key]));
+
+        let orphans = tree.clear(a, 0, 0);
+        assert_eq!(orphans, [key]);
+        assert_eq!(tree.node(root).disk, 0);
+        let revived = tree.settle_links(orphans);
+        assert_eq!(revived, tree.children(b));
+        assert_eq!(tree.node(b).disk, 800);
+        assert_eq!(tree.node(root).disk, 800);
+        assert_eq!(tree.node(root).files, 1);
+
+        // Moving the last name to the trash takes the size along.
+        let orphans = tree.detach(b, SizeMode::Disk);
+        assert!(tree.settle_links(orphans).is_empty());
+        assert_eq!(tree.node(root).disk, 0);
     }
 
     #[test]
