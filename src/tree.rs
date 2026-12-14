@@ -1,14 +1,15 @@
-//! Arena-backed directory tree built from a finished scan.
+//! Arena-backed directory tree, grown while the scan runs.
 //!
 //! Nodes live in one `Vec` and refer to each other by [`NodeId`], which keeps
 //! the tree compact and lets the UI walk both down (children) and up
-//! (parent) without reference counting.
+//! (parent) without reference counting. Nodes are only ever appended, so a
+//! `NodeId` keeps naming the same entry while the tree grows.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-use crate::scan::{EntryKind, ScanNode};
+use crate::scan::{Entry, EntryKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(u32);
@@ -74,47 +75,95 @@ impl Node {
     }
 }
 
+impl Node {
+    fn new(entry: Entry, parent: Option<NodeId>) -> Self {
+        Node {
+            name: entry.name.into_boxed_os_str(),
+            kind: entry.kind,
+            apparent: entry.apparent,
+            disk: entry.disk,
+            files: u64::from(entry.kind != EntryKind::Dir),
+            parent,
+            children: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Tree {
     nodes: Vec<Node>,
     /// Absolute path of the root node.
     root_path: PathBuf,
+    /// Folders whose contents changed since the last sort: their children
+    /// may be out of order. Always holds every folder above one it holds.
+    grown: HashSet<NodeId>,
 }
 
 impl Tree {
-    /// Flattens a scan result into an arena and sorts it by `mode`.
-    ///
-    /// Iterative on purpose: deep directory chains must not overflow the stack.
-    pub fn from_scan(root: ScanNode, root_path: PathBuf, mode: SizeMode) -> Self {
-        let mut nodes: Vec<Node> = Vec::new();
-        let mut stack: Vec<(ScanNode, Option<NodeId>)> = vec![(root, None)];
-        while let Some((mut scanned, parent)) = stack.pop() {
-            let id = NodeId(u32::try_from(nodes.len()).expect("more than 4 billion entries"));
-            let children = std::mem::take(&mut scanned.children);
-            nodes.push(Node {
-                name: scanned.name.into_boxed_os_str(),
-                kind: scanned.kind,
-                apparent: scanned.apparent,
-                disk: scanned.disk,
-                files: scanned.files,
-                parent,
-                children: Vec::with_capacity(children.len()),
-            });
-            if let Some(parent) = parent {
-                nodes[parent.index()].children.push(id);
-            }
-            stack.extend(children.into_iter().map(|child| (child, Some(id))));
+    /// A tree holding only `root`, the entry found at `root_path`.
+    pub fn new(root: Entry, root_path: PathBuf) -> Self {
+        Tree {
+            nodes: vec![Node::new(root, None)],
+            root_path,
+            grown: HashSet::new(),
         }
-        let mut tree = Tree { nodes, root_path };
-        tree.sort(mode);
-        tree
+    }
+
+    /// Adds `entries` to the folder `parent` and their sizes to it and every
+    /// folder above it. Children are not re-sorted until
+    /// [`Tree::sort_grown`]. Returns the new nodes, in the order of `entries`.
+    ///
+    /// `parent` must be attached: entries added below a detached folder
+    /// would count in the folders it used to be in.
+    pub fn add_children(
+        &mut self,
+        parent: NodeId,
+        entries: Vec<Entry>,
+    ) -> impl Iterator<Item = NodeId> + use<> {
+        let first = self.nodes.len();
+        let (mut apparent, mut disk, mut files) = (0, 0, 0);
+        for entry in entries {
+            let node = Node::new(entry, Some(parent));
+            apparent += node.apparent;
+            disk += node.disk;
+            files += node.files;
+            self.nodes.push(node);
+        }
+        let end = u32::try_from(self.nodes.len()).expect("more than 4 billion entries");
+        let added = (first as u32..end).map(NodeId);
+        self.nodes[parent.index()].children.extend(added.clone());
+
+        let mut ancestor = Some(parent);
+        while let Some(current) = ancestor {
+            let node = &mut self.nodes[current.index()];
+            node.apparent += apparent;
+            node.disk += disk;
+            node.files += files;
+            self.grown.insert(current);
+            ancestor = node.parent;
+        }
+        added
+    }
+
+    /// Whether entries were added in `id` or below it since the last sort.
+    pub fn has_grown(&self, id: NodeId) -> bool {
+        self.grown.contains(&id)
+    }
+
+    /// Re-sorts the children of the folders that grew since the last sort:
+    /// the result is the same as [`Tree::sort`], at a fraction of the cost
+    /// while the tree is being filled.
+    pub fn sort_grown(&mut self, mode: SizeMode) {
+        for id in std::mem::take(&mut self.grown) {
+            self.sort_children(id, mode);
+        }
     }
 
     pub fn root(&self) -> NodeId {
         NodeId(0)
     }
 
-    /// Number of entries the scan found, including detached ones.
+    /// Number of entries found so far, including detached ones.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -142,6 +191,7 @@ impl Tree {
         for i in 0..self.nodes.len() {
             self.sort_children(NodeId(i as u32), mode);
         }
+        self.grown.clear();
     }
 
     fn sort_children(&mut self, id: NodeId, mode: SizeMode) {
@@ -226,28 +276,7 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn file(name: &str, apparent: u64, disk: u64) -> ScanNode {
-        ScanNode {
-            name: name.into(),
-            kind: EntryKind::File,
-            apparent,
-            disk,
-            files: 1,
-            children: vec![],
-        }
-    }
-
-    fn dir(name: &str, children: Vec<ScanNode>) -> ScanNode {
-        ScanNode {
-            name: name.into(),
-            kind: EntryKind::Dir,
-            apparent: children.iter().map(|c| c.apparent).sum(),
-            disk: children.iter().map(|c| c.disk).sum(),
-            files: children.iter().map(|c| c.files).sum(),
-            children,
-        }
-    }
+    use crate::tree::test_support::{build, dir, file};
 
     fn names(tree: &Tree, id: NodeId) -> Vec<String> {
         tree.children(id)
@@ -271,7 +300,7 @@ mod tests {
                 file("medium", 4097, 8192),
             ],
         );
-        Tree::from_scan(scan, PathBuf::from("/data"), SizeMode::Apparent)
+        build(scan, SizeMode::Apparent)
     }
 
     #[test]
@@ -338,7 +367,7 @@ mod tests {
                 dir("docs", vec![file("a.pdf", 3000, 3000)]),
             ],
         );
-        let mut tree = Tree::from_scan(scan, PathBuf::from("/data"), SizeMode::Disk);
+        let mut tree = build(scan, SizeMode::Disk);
         let root = tree.root();
         let videos = tree.children(root)[0];
         let big = tree.children(videos)[0];
@@ -373,11 +402,164 @@ mod tests {
     }
 
     #[test]
+    fn growing_adds_sizes_up_to_the_root() {
+        let root = Entry {
+            name: "/data".into(),
+            kind: EntryKind::Dir,
+            apparent: 1,
+            disk: 1,
+        };
+        let mut tree = Tree::new(root, PathBuf::from("/data"));
+        let entry = |name: &str, kind, size| Entry {
+            name: name.into(),
+            kind,
+            apparent: size,
+            disk: size,
+        };
+        let added: Vec<_> = tree
+            .add_children(
+                tree.root(),
+                vec![
+                    entry("small", EntryKind::File, 10),
+                    entry("music", EntryKind::Dir, 2),
+                ],
+            )
+            .collect();
+        let music = added[1];
+        assert_eq!(tree.node(music).files, 0);
+        assert!(tree.has_grown(tree.root()));
+        tree.sort_grown(SizeMode::Disk);
+        assert!(!tree.has_grown(tree.root()));
+        assert_eq!(names(&tree, tree.root()), ["small", "music"]);
+
+        let song: Vec<_> = tree
+            .add_children(music, vec![entry("song.mp3", EntryKind::File, 50)])
+            .collect();
+        assert_eq!(tree.node(song[0]).parent, Some(music));
+        assert!(tree.has_grown(music) && tree.has_grown(tree.root()));
+        assert_eq!(tree.node(music).disk, 52);
+        assert_eq!(tree.node(tree.root()).disk, 63);
+        assert_eq!(tree.node(tree.root()).files, 2);
+        // Only the grown folders are re-sorted, which is enough.
+        tree.sort_grown(SizeMode::Disk);
+        assert_eq!(names(&tree, tree.root()), ["music", "small"]);
+        assert_eq!(tree.path(song[0]), PathBuf::from("/data/music/song.mp3"));
+    }
+
+    #[test]
+    fn sorting_what_grew_matches_a_full_sort() {
+        // Grow the same tree in steps, sorting what grew after each one, and
+        // switching the size mode midway.
+        let mut tree = build(dir("/data", vec![]), SizeMode::Disk);
+        let entry = |name: String, kind, apparent, disk| Entry {
+            name: name.into(),
+            kind,
+            apparent,
+            disk,
+        };
+        let mut folders = vec![tree.root()];
+        for step in 0..40u64 {
+            let parent = folders[(step * 7 % folders.len() as u64) as usize];
+            let entries = vec![
+                entry(format!("dir{step}"), EntryKind::Dir, 0, 0),
+                entry(
+                    format!("a{step}"),
+                    EntryKind::File,
+                    step * 31 % 17,
+                    step % 5,
+                ),
+                entry(
+                    format!("b{step}"),
+                    EntryKind::File,
+                    step % 3,
+                    step * 13 % 11,
+                ),
+            ];
+            let added: Vec<_> = tree.add_children(parent, entries).collect();
+            folders.push(added[0]);
+            if step == 20 {
+                tree.sort(SizeMode::Apparent);
+            } else if step % 3 == 0 {
+                tree.sort_grown(SizeMode::Apparent);
+            }
+        }
+        tree.sort_grown(SizeMode::Apparent);
+
+        let order = |tree: &Tree| -> Vec<Vec<NodeId>> {
+            (0..tree.len() as u32)
+                .map(|i| tree.children(NodeId(i)).to_vec())
+                .collect()
+        };
+        let grown = order(&tree);
+        tree.sort(SizeMode::Apparent);
+        assert_eq!(grown, order(&tree));
+    }
+
+    #[test]
     fn root_cannot_be_detached() {
         let mut tree = sample();
         let before = tree.node(tree.root()).disk;
         tree.detach(tree.root(), SizeMode::Disk);
         assert_eq!(tree.node(tree.root()).disk, before);
         assert_eq!(tree.children(tree.root()).len(), 4);
+    }
+}
+
+/// Builds trees from a nested description, through the same
+/// [`Tree::add_children`] the scan uses.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// A file or a folder with its contents. A folder's own size is 0.
+    pub struct Sample {
+        name: &'static str,
+        kind: EntryKind,
+        apparent: u64,
+        disk: u64,
+        children: Vec<Sample>,
+    }
+
+    pub fn file(name: &'static str, apparent: u64, disk: u64) -> Sample {
+        Sample {
+            name,
+            kind: EntryKind::File,
+            apparent,
+            disk,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn dir(name: &'static str, children: Vec<Sample>) -> Sample {
+        Sample {
+            name,
+            kind: EntryKind::Dir,
+            apparent: 0,
+            disk: 0,
+            children,
+        }
+    }
+
+    fn entry(sample: &Sample) -> Entry {
+        Entry {
+            name: sample.name.into(),
+            kind: sample.kind,
+            apparent: sample.apparent,
+            disk: sample.disk,
+        }
+    }
+
+    /// The tree of `root`, rooted at a path equal to its name, sorted by `mode`.
+    pub fn build(root: Sample, mode: SizeMode) -> Tree {
+        let mut tree = Tree::new(entry(&root), PathBuf::from(root.name));
+        let mut pending = vec![(tree.root(), root.children)];
+        while let Some((parent, children)) = pending.pop() {
+            let ids = tree.add_children(parent, children.iter().map(entry).collect());
+            for (id, child) in ids.zip(children) {
+                pending.push((id, child.children));
+            }
+        }
+        tree.sort_grown(mode);
+        tree
     }
 }

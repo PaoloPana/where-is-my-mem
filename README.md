@@ -2,7 +2,7 @@
 
 A disk usage analyzer for the terminal, inspired by [WinDirStat](https://windirstat.net/).
 
-The **Disk** tab scans a directory in parallel, then shows:
+The **Disk** tab scans a directory in parallel and shows, while the scan runs and after:
 
 - the **folder list**, sorted by size, with share of the parent and file counts;
 - the **extensions list**, with the space each file type takes and its colour;
@@ -92,7 +92,7 @@ Options:
 | `Enter` `→` / `l`      | Open the selected folder                                |
 | `Backspace` `←` / `h`  | Go to the parent folder                                 |
 | `a`                    | Toggle disk usage / apparent size                       |
-| `d` / `Delete`         | Move the marked entries, or the selected one, to the trash (asks for confirmation) |
+| `d` / `Delete`         | Move the marked entries, or the selected one, to the trash (asks for confirmation; once the scan is over) |
 | **Docker tab**         |                                                         |
 | `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
 | `d` / `Delete`         | Remove the marked images or stopped containers, or delete the marked unused volumes; with nothing marked, the selected one (asks for confirmation) |
@@ -131,6 +131,17 @@ Disk tab, marks stay while you move between folders, and an entry inside a marke
 goes with the folder. In the Docker tab, marked entries that cannot be removed (an image
 or volume still used by a container, a running container) are listed in the dialog as
 left alone, with the reason. What could not be removed stays marked.
+
+**While the scan runs** everything above can already be browsed: the list, the
+extensions and the treemap appear at once and grow as folders are read, a few times per second. The list's title says `scanning, sizes so far` and the
+footer shows the scan's progress (entries found, time, errors) instead of its summary;
+a folder the scan has not reached yet says so. You can move, open folders, mark entries
+and switch the size mode with `a`. The current folder and the marks stay as the lists
+are re-sorted; an entry you selected stays selected wherever it moves, otherwise the
+selection stays on the largest entry. Moving to the trash waits for the scan to finish:
+`d` then says so, because the dialog would show partial sizes and the scanner may still
+be reading the folders that would go. Marks made meanwhile are kept for then. Once the
+scan is over, sizes, order and statistics are exactly what a complete scan gives.
 
 **Confirmations** have two buttons, the action and Cancel, with the action highlighted:
 the key that asked (`d`, `p`, `c`) followed by `Enter` does it. `←` `→` or `Tab` move the
@@ -223,15 +234,16 @@ rest goes on. The footer then sums up what was removed and the first failure, if
 src/
 ├── main.rs              CLI parsing, starts the app
 ├── app/
-│   ├── mod.rs           app state, tabs, event loop, disk scan in the background
-│   ├── disk.rs          disk tab: navigation, size modes, move to trash
+│   ├── mod.rs           app state, tabs, event loop
+│   ├── scanning.rs      disk scan in the background, its listings added to the tree
+│   ├── disk.rs          disk tab: navigation, size modes, move to trash, growing while scanning
 │   ├── docker.rs        Docker tab: views, background loading, removals
 │   ├── cleanup.rs       the cleanup dialog and its background job
 │   ├── dialog.rs        confirmation buttons: focus, keys, clicks
 │   ├── list.rs          selection, marks and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
-├── scan.rs              parallel scanner (rayon) → recursive ScanNode tree
-├── tree.rs              arena tree (Vec<Node> + NodeId), sorting, paths
+├── scan.rs              parallel scanner (rayon) → one listing per directory, sent as read
+├── tree.rs              arena tree (Vec<Node> + NodeId), growing, sorting, paths
 ├── extensions.rs        per-extension stats and colour assignment
 ├── treemap.rs           squarified treemap layout, pure geometry
 ├── docker.rs            runs the docker CLI, reads everything, parses its formats
@@ -250,14 +262,27 @@ src/
 ```
 
 - **Scanning** runs on a background thread with a dedicated rayon pool: each folder is
-  read, files are recorded and subfolders are scanned in parallel. The UI shows live
-  counters meanwhile.
+  read, its entries are sent through a channel as one *listing*, and its subfolders are
+  then scanned in parallel. A listing names its folder by a token and gives each
+  subfolder a new one, so the UI can tell where to attach it; a folder's listing is
+  always sent before its subfolders' ones. The scanner threads also tally the listing's
+  files by extension, so the UI merges a few rows per folder instead of one per file.
+- **Growing the tree**: the UI thread adds the listings to the arena tree a few times per
+  second, for at most 30 ms at a time so that keys stay responsive (it catches up right
+  after the next screen update). Nodes are only appended, so a `NodeId` names the same
+  entry for the whole session: the current folder, the selection and the marks are kept
+  by `NodeId`, not by position. Adding a listing adds its sizes to its folder and every
+  folder above, and notes them as *grown*; only grown folders are re-sorted, which gives
+  the same order as a full sort at a fraction of the cost. Building the tree while
+  scanning, rather than from a separate recursive tree at the end, also lowers peak
+  memory: about 250 MB instead of 430 MB for 2 million files.
 - **Sizes**: *disk usage* (`st_blocks × 512`, like `du`) or *apparent size* (`st_size`).
   Files with several hard links are counted once. Symlinks are never followed.
   Other filesystems (mount points) are skipped unless `--cross-mounts` is given.
 - **Treemap**: the squarified algorithm lays out rectangles; each terminal cell shows two
   vertical pixels with `▀`, files get a cushion-like shading so neighbours stay distinct.
-  The painted map is cached and rebuilt only when folder, size mode or window size change.
+  The painted map is cached and rebuilt only when folder, size mode or window size change,
+  or, while scanning, when the folder shown grew or the extension colours changed.
 - **Move to trash** uses the system trash (freedesktop trash on Linux, Recycle Bin on
   Windows, Trash on macOS) through the [`trash`](https://crates.io/crates/trash) crate.
   Marked entries are moved one after the other, with a progress count. The move runs on
@@ -304,7 +329,7 @@ cargo clippy --all-targets
 - [x] Docker tab: bulk cleanup of unused images, stopped containers and unattached volumes
 - [x] Mark several entries and act on them at once; confirmation buttons answered with Enter
 - [ ] Other actions on the selection: open in file manager, copy path
-- [ ] Show the tree progressively while scanning
+- [x] Show the tree progressively while scanning
 - [ ] Rescan the selected folder
 - [ ] Highlight in the treemap all files of the selected extension
 - [x] Mouse support: click, double click, wheel, path and tabs

@@ -1,5 +1,5 @@
-//! The disk tab once the scan is done: navigation, size modes, marking
-//! entries and moving them to the trash.
+//! The disk tab: navigation, size modes, marking entries and moving them
+//! to the trash, while the scan fills the tree and after.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use anyhow::Result;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -17,12 +18,14 @@ use ratatui::layout::{Position, Rect};
 use super::Status;
 use super::dialog::{Answer, Question};
 use super::mouse::{ClickTracker, WHEEL_STEP, row_at};
+use super::scanning::{Received, ScanJob, ScanState};
 use crate::extensions::ExtensionTable;
 use crate::format::human_size;
+use crate::scan::ScanOptions;
 use crate::tree::{NodeId, SizeMode, Tree};
 use crate::ui::treemap_view::TreemapCache;
 
-/// State of the browsing screen once the scan is done.
+/// State of the disk tab, from the start of the scan.
 pub struct Browser {
     pub tree: Tree,
     pub extensions: ExtensionTable,
@@ -31,12 +34,16 @@ pub struct Browser {
     pub current: NodeId,
     /// Index of the selected entry among `current`'s children.
     pub selected: usize,
+    /// Whether the user chose the selected entry, rather than it being the
+    /// first one of the folder. While the scan runs, a chosen entry stays
+    /// selected wherever sorting moves it; otherwise the first, largest,
+    /// entry is.
+    selection_chosen: bool,
     /// First visible row of the list; kept up to date by the renderer.
     pub list_offset: usize,
     /// Number of visible rows in the list, as of the last render.
     pub list_height: usize,
-    pub scan_time: Duration,
-    pub scan_errors: u64,
+    pub scan: ScanState,
     pub treemap: Option<TreemapCache>,
     /// Dialog shown on top of the screen; it receives all keys while open.
     pub overlay: Option<Overlay>,
@@ -91,23 +98,29 @@ impl TrashJob {
 }
 
 impl Browser {
-    pub(super) fn new(
-        tree: Tree,
-        extensions: ExtensionTable,
+    /// Starts scanning `root` in the background; the tree fills up as the
+    /// scan goes.
+    pub(super) fn start(
+        root: &Path,
+        opts: ScanOptions,
         mode: SizeMode,
-        scan_time: Duration,
-        scan_errors: u64,
-    ) -> Self {
+        threads: Option<usize>,
+    ) -> Result<Self> {
+        let (tree, job) = ScanJob::start(root, opts, threads)?;
+        Ok(Browser::new(tree, ScanState::Running(job), mode))
+    }
+
+    fn new(tree: Tree, scan: ScanState, mode: SizeMode) -> Self {
         Browser {
             current: tree.root(),
             tree,
-            extensions,
+            extensions: ExtensionTable::default(),
             mode,
             selected: 0,
+            selection_chosen: false,
             list_offset: 0,
             list_height: 1,
-            scan_time,
-            scan_errors,
+            scan,
             treemap: None,
             overlay: None,
             status: None,
@@ -115,6 +128,68 @@ impl Browser {
             marked: HashSet::new(),
             clicks: ClickTracker::default(),
         }
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        matches!(self.scan, ScanState::Running(_))
+    }
+
+    /// Whether the scan found more than has been added to the tree yet.
+    pub(super) fn scan_is_behind(&self) -> bool {
+        matches!(&self.scan, ScanState::Running(job) if job.is_behind())
+    }
+
+    /// Adds what the scan found since the last call, re-sorts what grew and
+    /// keeps the current folder, the selected entry and the marks. Fails
+    /// only if the scan thread crashed.
+    pub(super) fn check_scan(&mut self) -> Result<()> {
+        let ScanState::Running(job) = &mut self.scan else {
+            return Ok(());
+        };
+        let finished = match job.receive(&mut self.tree, &mut self.extensions)? {
+            Received::Nothing => return Ok(()),
+            Received::Some => None,
+            Received::Finished => Some(ScanState::Done {
+                time: job.started.elapsed(),
+                errors: job.errors(),
+            }),
+        };
+        self.show_growth();
+        if let Some(done) = finished {
+            self.scan = done;
+        }
+        Ok(())
+    }
+
+    /// Re-sorts the folders that grew since the last call, keeping a
+    /// chosen entry selected, and drops the treemap if what it shows
+    /// changed: the current folder's contents or the extension colours.
+    fn show_growth(&mut self) {
+        // New entries were appended: the indices of the others still hold.
+        let selected = self.selected_id();
+        let colors: Vec<String> = self.extensions.colored().map(str::to_owned).collect();
+        let current_grew = self.tree.has_grown(self.current);
+
+        self.tree.sort_grown(self.mode);
+        self.extensions.sort(self.mode);
+
+        let recolored = !self
+            .extensions
+            .colored()
+            .eq(colors.iter().map(String::as_str));
+        if current_grew || recolored {
+            self.treemap = None;
+        }
+        if self.selection_chosen
+            && let Some(id) = selected
+        {
+            self.selected = self.position_of(id);
+        }
+    }
+
+    /// Index of `id` among the current folder's entries, or 0.
+    fn position_of(&self, id: NodeId) -> usize {
+        self.entries().iter().position(|&e| e == id).unwrap_or(0)
     }
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
@@ -228,6 +303,7 @@ impl Browser {
             return;
         };
         self.selected = index;
+        self.selection_chosen = true;
         let id = self.entries()[index];
         if mark {
             self.toggle_mark(id);
@@ -261,12 +337,14 @@ impl Browser {
 
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.entries().len().saturating_sub(1));
+        self.selection_chosen = true;
     }
 
     fn enter_selected(&mut self) {
         if let Some(id) = self.selected_id().filter(|&id| self.tree.node(id).is_dir()) {
             self.current = id;
             self.selected = 0;
+            self.selection_chosen = false;
             self.list_offset = 0;
         }
     }
@@ -284,30 +362,40 @@ impl Browser {
         while let Some(parent) = self.tree.node(came_from).parent {
             if parent == ancestor {
                 self.current = ancestor;
-                self.selected = self
-                    .entries()
-                    .iter()
-                    .position(|&id| id == came_from)
-                    .unwrap_or(0);
+                self.selected = self.position_of(came_from);
+                self.selection_chosen = true;
                 return;
             }
             came_from = parent;
         }
     }
 
+    /// Sorts everything by the other size. While the scan runs this is as
+    /// correct as afterwards: the tree keeps both sizes of every entry, and
+    /// what arrives next is sorted by the new mode.
     fn toggle_mode(&mut self) {
         let selected = self.selected_id();
         self.mode = self.mode.toggled();
         self.tree.sort(self.mode);
         self.extensions.sort(self.mode);
         if let Some(id) = selected {
-            self.selected = self.entries().iter().position(|&e| e == id).unwrap_or(0);
+            self.selected = self.position_of(id);
         }
     }
 
     /// Asks to move the marked entries to the trash, or the selected one
     /// when nothing is marked.
+    ///
+    /// Refused while the scan runs: the dialog would show partial sizes,
+    /// and the scanner may still be reading the folders that would go.
     fn ask_trash(&mut self) {
+        if self.is_scanning() {
+            self.status = Some(Status::Error(
+                "Wait for the scan to finish to move entries to the trash: sizes are still partial"
+                    .to_owned(),
+            ));
+            return;
+        }
         let items = if self.marked.is_empty() {
             self.selected_id()
                 .map(|id| TrashItem {
@@ -429,6 +517,7 @@ impl Browser {
         }
         if moved_out {
             self.selected = 0;
+            self.selection_chosen = false;
             self.list_offset = 0;
         }
     }
@@ -498,6 +587,161 @@ mod tests {
             Status::Info(t) => format!("info: {t}"),
             Status::Error(t) => format!("error: {t}"),
         }
+    }
+
+    use crate::extensions::tally;
+    use crate::scan::{Entry, EntryKind};
+    use crate::tree::test_support::{build, dir, file};
+    use ratatui::buffer::Buffer;
+    use std::time::Duration;
+
+    fn browser() -> Browser {
+        let tree = build(
+            dir(
+                "/data",
+                vec![
+                    dir(
+                        "photos",
+                        vec![file("a.jpg", 5000, 5000), file("b.jpg", 7000, 7000)],
+                    ),
+                    dir("music", vec![]),
+                    file("small", 10, 10),
+                ],
+            ),
+            SizeMode::Disk,
+        );
+        let done = ScanState::Done {
+            time: Duration::ZERO,
+            errors: 0,
+        };
+        let mut browser = Browser::new(tree, done, SizeMode::Disk);
+        let ids: Vec<NodeId> = browser.tree.descendants(browser.tree.root()).collect();
+        for id in ids {
+            let entries: Vec<Entry> = browser
+                .tree
+                .children(id)
+                .iter()
+                .map(|&c| {
+                    let node = browser.tree.node(c);
+                    Entry {
+                        name: node.name.to_os_string(),
+                        kind: node.kind,
+                        apparent: node.apparent,
+                        disk: node.disk,
+                    }
+                })
+                .collect();
+            browser.extensions.merge(tally(&entries));
+        }
+        browser.extensions.sort(SizeMode::Disk);
+        browser
+    }
+
+    fn file_entry(name: &str, size: u64) -> Entry {
+        Entry {
+            name: name.into(),
+            kind: EntryKind::File,
+            apparent: size,
+            disk: size,
+        }
+    }
+
+    fn child(browser: &Browser, parent: NodeId, name: &str) -> NodeId {
+        *browser
+            .tree
+            .children(parent)
+            .iter()
+            .find(|&&id| *browser.tree.node(id).name == *std::ffi::OsStr::new(name))
+            .unwrap()
+    }
+
+    /// Adds files to `parent` as the scan would.
+    fn grow(browser: &mut Browser, parent: NodeId, files: Vec<Entry>) {
+        browser.extensions.merge(tally(&files));
+        browser.tree.add_children(parent, files).for_each(drop);
+        browser.show_growth();
+    }
+
+    fn paint_treemap(browser: &mut Browser) {
+        let area = Rect::new(0, 0, 20, 5);
+        crate::ui::treemap_view::render(&mut Buffer::empty(area), area, browser);
+    }
+
+    #[test]
+    fn growth_keeps_folder_selection_and_marks() {
+        let mut browser = browser();
+        let root = browser.tree.root();
+        let (photos, music, small) = (
+            child(&browser, root, "photos"),
+            child(&browser, root, "music"),
+            child(&browser, root, "small"),
+        );
+        browser.select(browser.position_of(small));
+        browser.toggle_mark(photos);
+        assert_eq!(browser.entries(), [photos, small, music]);
+
+        grow(&mut browser, music, vec![file_entry("song.jpg", 20_000)]);
+
+        assert_eq!(browser.current, root);
+        assert_eq!(browser.entries(), [music, photos, small]);
+        assert_eq!(
+            browser.selected_id(),
+            Some(small),
+            "the selection follows the entry"
+        );
+        assert!(browser.marked.contains(&photos));
+        assert_eq!(browser.tree.node(root).disk, 32_010);
+    }
+
+    #[test]
+    fn without_a_choice_the_largest_entry_stays_selected() {
+        let mut browser = browser();
+        let root = browser.tree.root();
+        let (photos, music) = (
+            child(&browser, root, "photos"),
+            child(&browser, root, "music"),
+        );
+        assert_eq!(browser.selected_id(), Some(photos));
+        grow(&mut browser, music, vec![file_entry("song.jpg", 20_000)]);
+        assert_eq!(browser.selected_id(), Some(music));
+    }
+
+    #[test]
+    fn the_treemap_is_repainted_when_what_it_shows_grew() {
+        let mut browser = browser();
+        let root = browser.tree.root();
+        let (photos, music) = (
+            child(&browser, root, "photos"),
+            child(&browser, root, "music"),
+        );
+        browser.current = photos;
+        paint_treemap(&mut browser);
+        assert!(browser.treemap.is_some());
+
+        // Elsewhere, and the extensions keep their colours.
+        grow(&mut browser, music, vec![file_entry("c.jpg", 100)]);
+        assert!(browser.treemap.is_some());
+
+        // A new extension takes the first colour.
+        grow(&mut browser, music, vec![file_entry("film.mkv", 1_000_000)]);
+        assert!(browser.treemap.is_none());
+
+        paint_treemap(&mut browser);
+        grow(&mut browser, photos, vec![file_entry("d.jpg", 1)]);
+        assert!(browser.treemap.is_none(), "the folder shown grew");
+    }
+
+    #[test]
+    fn the_trash_waits_for_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"data").unwrap();
+        let mut browser =
+            Browser::start(dir.path(), ScanOptions::default(), SizeMode::Disk, Some(1)).unwrap();
+        assert!(browser.is_scanning());
+        browser.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(browser.overlay.is_none());
+        assert!(matches!(&browser.status, Some(Status::Error(text)) if text.contains("scan")));
+        assert!(dir.path().join("file").exists());
     }
 
     #[test]

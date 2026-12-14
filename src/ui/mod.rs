@@ -11,7 +11,9 @@
 //! └ footer: key bindings or status, scan summary ────────────────┘
 //! ```
 //!
-//! Dialogs (such as the move-to-trash confirmation) are drawn on top.
+//! While the scan runs, the list's title says sizes are partial and the
+//! footer shows the scan's progress instead of its summary. Dialogs (such
+//! as the move-to-trash confirmation) are drawn on top.
 
 mod docker_view;
 pub mod treemap_view;
@@ -25,7 +27,9 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Padding, Paragraph, Row, Table, TableState};
 
-use crate::app::{Answer, App, Browser, Overlay, Phase, Question, ScanJob, Status, Tab, TrashItem};
+use crate::app::{
+    Answer, App, Browser, Overlay, Question, ScanJob, ScanState, Status, Tab, TrashItem,
+};
 use crate::extensions::OTHER_COLOR;
 use crate::format::{human_count, human_size, percent};
 use crate::scan::EntryKind;
@@ -49,10 +53,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     frame.render_widget(tabs, tabs_area);
 
     let has_tabs = app.docker.is_some();
-    match (app.tab, &mut app.phase, &mut app.docker) {
-        (Tab::Docker, _, Some(docker)) => docker_view::render(frame, header, body, docker),
-        (_, Phase::Scanning(job), _) => render_scanning(frame, body, job),
-        (_, Phase::Browsing(browser), _) => render_browser(frame, header, body, browser, has_tabs),
+    match (app.tab, &mut app.docker) {
+        (Tab::Docker, Some(docker)) => docker_view::render(frame, header, body, docker),
+        _ => render_browser(frame, header, body, &mut app.disk, has_tabs),
     }
 }
 
@@ -80,39 +83,6 @@ fn tab_bar(app: &App) -> (Line<'static>, Vec<Option<Tab>>) {
 
 fn spinner(elapsed: std::time::Duration) -> char {
     SPINNER[(elapsed.as_millis() / 100) as usize % SPINNER.len()]
-}
-
-fn render_scanning(frame: &mut Frame, area: Rect, job: &ScanJob) {
-    let elapsed = job.started.elapsed();
-    let spinner = spinner(elapsed);
-    let progress = &job.progress;
-    let stat = |label: &str, value: String| {
-        Line::from(vec![
-            Span::raw(format!("{label:>8}  ")).dim(),
-            Span::raw(value).bold(),
-        ])
-    };
-    let lines = vec![
-        Line::from(format!("{spinner} Scanning {}", job.root.display())).bold(),
-        Line::default(),
-        stat("files", human_count(progress.files.load(Ordering::Relaxed))),
-        stat(
-            "folders",
-            human_count(progress.dirs.load(Ordering::Relaxed)),
-        ),
-        stat("size", human_size(progress.bytes.load(Ordering::Relaxed))),
-        stat(
-            "errors",
-            human_count(progress.errors.load(Ordering::Relaxed)),
-        ),
-        stat("elapsed", format!("{:.1}s", elapsed.as_secs_f64())),
-        Line::default(),
-        Line::from("q to quit").dim(),
-    ];
-
-    let area = centered(area, 72, lines.len() as u16 + 2);
-    let block = Block::bordered().title(" Disk ");
-    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn render_browser(
@@ -203,18 +173,21 @@ fn path_crumbs(browser: &Browser) -> Vec<(String, NodeId)> {
 fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let total = browser.tree.node(browser.current).size(browser.mode);
     let count = browser.entries().len();
-    let title = match browser.marked.len() {
-        0 => " Folder ".to_owned(),
-        n => format!(" Folder · {n} marked "),
-    };
-    let block = Block::bordered().title(title).title_bottom(
+    let mut title = vec![Span::raw(" Folder ")];
+    if !browser.marked.is_empty() {
+        title.push(Span::raw(format!("· {} marked ", browser.marked.len())));
+    }
+    if browser.is_scanning() {
+        title.push(Span::raw("· scanning, sizes so far ").yellow());
+    }
+    let block = Block::bordered().title(Line::from(title)).title_bottom(
         Line::from(format!(" {}/{} ", (browser.selected + 1).min(count), count)).right_aligned(),
     );
 
     // Only build rows for the visible window: directories can hold millions of entries.
-    let rows = rows_below_header(block.inner(area));
-    browser.hitboxes.rows = rows;
-    let height = rows.height as usize;
+    let row_area = rows_below_header(block.inner(area));
+    browser.hitboxes.rows = row_area;
+    let height = row_area.height as usize;
     browser.list_height = height;
     browser.list_offset = scroll_into_view(browser.selected, browser.list_offset, height);
     let visible = browser
@@ -285,6 +258,12 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
         state.select(Some(browser.selected - browser.list_offset));
     }
     frame.render_stateful_widget(table, area, &mut state);
+    if count == 0 && browser.is_scanning() {
+        frame.render_widget(
+            Line::from("Nothing found here yet: still scanning").dim(),
+            row_area,
+        );
+    }
 }
 
 fn render_extensions(frame: &mut Frame, area: Rect, browser: &Browser) {
@@ -359,8 +338,11 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
                 ("⌫/←", "up"),
                 ("a", "size mode"),
                 ("space", "mark"),
-                ("d", "trash"),
             ];
+            // Moving to the trash waits for the scan to finish.
+            if !browser.is_scanning() {
+                keys.push(("d", "trash"));
+            }
             if has_tabs {
                 keys.push(("⇥", "docker"));
             }
@@ -373,22 +355,38 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
         frame.render_widget(left_line, area);
         return;
     }
-    let summary = format!(
-        "{} entries scanned in {:.1}s · {} errors ",
-        human_count(browser.tree.len() as u64),
-        browser.scan_time.as_secs_f64(),
-        human_count(browser.scan_errors),
-    );
+    let summary = match &browser.scan {
+        ScanState::Running(job) => scan_progress(job),
+        ScanState::Done { time, errors } => Line::from(format!(
+            "{} entries scanned in {:.1}s · {} errors ",
+            human_count(browser.tree.len() as u64),
+            time.as_secs_f64(),
+            human_count(*errors),
+        ))
+        .dim(),
+    };
     let [left, right] = Layout::horizontal([
         Constraint::Fill(1),
-        Constraint::Length(summary.chars().count() as u16),
+        Constraint::Length(summary.width() as u16),
     ])
     .areas(area);
     frame.render_widget(left_line, left);
-    frame.render_widget(
-        Paragraph::new(summary).dim().alignment(Alignment::Right),
-        right,
-    );
+    frame.render_widget(Paragraph::new(summary).alignment(Alignment::Right), right);
+}
+
+/// What the scan found so far, for the footer while it runs.
+fn scan_progress(job: &ScanJob) -> Line<'static> {
+    let elapsed = job.started.elapsed();
+    let progress = &job.progress;
+    let entries = progress.files.load(Ordering::Relaxed) + progress.dirs.load(Ordering::Relaxed);
+    Line::from(format!(
+        "{} Scanning: {} entries · {:.1}s · {} errors ",
+        spinner(elapsed),
+        human_count(entries),
+        elapsed.as_secs_f64(),
+        human_count(job.errors()),
+    ))
+    .yellow()
 }
 
 /// Draws the open dialog, if any, centred over the screen.
