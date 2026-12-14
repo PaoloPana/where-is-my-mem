@@ -261,7 +261,10 @@ The scan runs in parallel and everything can be browsed while it runs:
 - **While scanning**, the list, the extensions and the treemap appear at once and grow a
   few times per second. The list's title says `scanning, sizes so far`, the footer shows
   the progress (entries found, time, errors) instead of the summary, and a folder not
-  reached yet says so. You can move, open folders, mark and switch the size mode; the
+  reached yet says so. Folders still being read have a spinner instead of `▸`. When the
+  scanned folder is where a filesystem is mounted (e.g. `/`, or a whole disk) and
+  `--cross-mounts` is off, the footer also has a progress bar, estimated from the space in
+  use on that filesystem; it stops at 99% until the scan is over. You can move, open folders, mark and switch the size mode; the
   current folder and the marks stay as the lists are re-sorted, and an entry you selected
   stays selected wherever it moves (until you pick one, the selection stays on the
   largest entry). Once the scan is
@@ -287,7 +290,8 @@ The scan runs in parallel and everything can be browsed while it runs:
 - **Rescanning** (`r`, `R`) shows changes made on disk after the scan (e.g. after cleaning
   up outside the app) without restarting or reading everything again:
   - the folder empties and fills again as it is read, with `rescanning, sizes so far` in
-    the title and the progress in the footer; the folders above it and the extensions
+    the title and the progress in the footer, with a bar estimated from the folder's
+    previous size; the folders above it and the extensions
     follow, and the rest of the tree is not read again;
   - once over, that part of the tree holds exactly what a fresh scan would find, and the
     footer says how long it took and how the folder's size changed;
@@ -414,7 +418,7 @@ cargo fmt --check
 - [x] Mouse support: click, double click, wheel, path and tabs
 - [x] Group versioned names (`libfoo.so.1.2`) under their real extension
 - [x] Lower memory per node for very large disks
-- [ ] Progress bar while the disk scan runs (or an animation on the folders being scanned)
+- [x] Progress bar while the disk scan runs (or an animation on the folders being scanned)
 - [ ] Settings dialog (size mode, move to the trash or delete directly, …), saved locally
 - [ ] Standard actions on the F1–F12 keys
 - [ ] Help dialog on F1 listing the actions (move, remove, …)

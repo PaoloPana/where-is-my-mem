@@ -365,7 +365,8 @@ impl Tree {
         self.folder(id).map_or(&[], |f| &f.children)
     }
 
-    fn parent(&self, id: NodeId) -> Option<NodeId> {
+    /// The folder holding `id`, cheaper than through [`Tree::node`].
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
         self.nodes[id.index()].parent()
     }
 
