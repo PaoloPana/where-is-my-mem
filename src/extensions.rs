@@ -200,13 +200,7 @@ pub fn total_below(tree: &Tree, id: NodeId, ext: &str) -> ExtTotal {
 /// Whether [`extension_of`] `file_name` is `ext`, without allocating for
 /// the usual ASCII extensions.
 pub fn has_extension(file_name: &OsStr, ext: &str) -> bool {
-    let bytes = file_name.as_encoded_bytes();
-    // As for `Path::extension`: the part after the last dot, unless the
-    // only dot starts the name (`.bashrc`).
-    let own = match bytes.iter().rposition(|&b| b == b'.') {
-        Some(dot) if dot > 0 => &bytes[dot + 1..],
-        _ => &[][..],
-    };
+    let own = real_extension(file_name).map_or(&[][..], OsStr::as_encoded_bytes);
     if own.is_ascii() {
         // `ext` comes lower-case from the table.
         own.len() == ext.len()
@@ -247,12 +241,40 @@ pub fn tally(entries: &[Entry]) -> Vec<ExtStat> {
 }
 
 /// Lower-case extension of a file name, empty if it has none.
-/// Dot-files such as `.bashrc` have no extension.
+/// Dot-files such as `.bashrc` have no extension, and version numbers
+/// after the extension are skipped: `libfoo.so.1.2` counts as `so`.
 pub fn extension_of(file_name: &OsStr) -> String {
-    Path::new(file_name)
-        .extension()
+    real_extension(file_name)
         .map(|ext| ext.to_string_lossy().to_lowercase())
         .unwrap_or_default()
+}
+
+/// The extension of `file_name` as [`Path::extension`] reads it, except
+/// that trailing all-digit parts are skipped when a real extension comes
+/// before them: `libfoo.so.1.2` and `app.log.1` give `so` and `log`, while
+/// `notes.1`, `python3.12` or `v1.2` keep their last part, as nothing but
+/// digits or a plain name comes before it.
+fn real_extension(file_name: &OsStr) -> Option<&OsStr> {
+    let path = Path::new(file_name);
+    let last = path.extension()?;
+    if !is_number(last) {
+        return Some(last);
+    }
+    let mut stem = path.file_stem()?;
+    loop {
+        let rest = Path::new(stem);
+        match rest.extension() {
+            Some(ext) if is_number(ext) => stem = rest.file_stem()?,
+            Some(ext) if !ext.is_empty() => return Some(ext),
+            _ => return Some(last),
+        }
+    }
+}
+
+/// Whether `part` is a non-empty run of ASCII digits, e.g. a version number.
+fn is_number(part: &OsStr) -> bool {
+    let bytes = part.as_encoded_bytes();
+    !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
 }
 
 #[cfg(test)]
@@ -309,6 +331,28 @@ mod tests {
     }
 
     #[test]
+    fn version_numbers_after_the_extension_are_skipped() {
+        let cases = [
+            ("libfoo.so.1.2", "so"),
+            ("libc.so.6", "so"),
+            ("libssl.SO.3.0.13", "so"),
+            ("app.log.1", "log"),
+            ("syslog.2.gz", "gz"),
+            ("photo.2024.jpg", "jpg"),
+            ("ls.1", "1"),
+            ("python3.12", "12"),
+            ("v1.2.3", "3"),
+            ("data.0001", "0001"),
+            (".so.1", "1"),
+            ("odd..1", "1"),
+            ("lib.so.1a", "1a"),
+        ];
+        for (name, ext) in cases {
+            assert_eq!(extension_of(OsStr::new(name)), ext, "{name}");
+        }
+    }
+
+    #[test]
     fn aggregates_and_ranks_extensions() {
         let tree = build(
             dir(
@@ -350,8 +394,14 @@ mod tests {
             "Ünïcode.ÉTÉ",
             "kelvin.\u{212a}b",
             "a.b.c",
+            "libfoo.so.1.2",
+            "libÉTÉ.Été.3",
+            "ls.1",
+            "odd..1",
         ];
-        let exts = ["jpg", "gz", "", "txt", "été", "kb", "c", "b.c", "JPG"];
+        let exts = [
+            "jpg", "gz", "", "txt", "été", "kb", "c", "b.c", "JPG", "so", "1", "2",
+        ];
         for name in names {
             for ext in exts {
                 assert_eq!(
@@ -413,9 +463,11 @@ mod tests {
             entry("photos", EntryKind::Dir, 4096),
             entry("b.jpg", EntryKind::File, 5),
             entry("link", EntryKind::Other, 1),
+            entry("libfoo.so.1.2", EntryKind::File, 7),
+            entry("libbar.so", EntryKind::File, 3),
         ]);
         let rows: Vec<_> = stats.iter().map(|s| (s.label(), s.files, s.disk)).collect();
-        assert_eq!(rows, [("jpg", 2, 15), ("(none)", 1, 1)]);
+        assert_eq!(rows, [("jpg", 2, 15), ("(none)", 1, 1), ("so", 2, 10)]);
     }
 
     #[test]
