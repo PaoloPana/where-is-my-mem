@@ -12,6 +12,61 @@ The **Disk** tab scans a directory in parallel and shows, while the scan runs an
 When Docker is installed, the **Docker** tab lists images, containers, volumes and
 build cache by size, with what uses each one, to see at a glance what can be cleaned up.
 
+## Install
+
+On Linux (x86_64, aarch64, armv7) and macOS (Intel, Apple silicon), install the latest
+release into `~/.local/bin` with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh
+```
+
+or, without curl:
+
+```bash
+wget -qO- https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh
+```
+
+The script ([`install.sh`](install.sh)) picks the archive for your system, checks its
+SHA-256 against the release, installs the binary and prints the installed version. It
+warns if the install directory is not on your `PATH`. Options go after `sh -s --`:
+
+```bash
+# A specific release, and a system-wide directory (sudo is used only for a directory you cannot write to)
+curl -fsSL https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh -s -- --version 0.1.0 --dir /usr/local/bin
+```
+
+| Option            | Environment variable | Meaning                                              |
+|-------------------|----------------------|------------------------------------------------------|
+| `--version <tag>` | `WIMM_VERSION`       | Install this release instead of the latest           |
+| `--dir <dir>`     | `WIMM_INSTALL_DIR`   | Install directory (default `~/.local/bin`)           |
+| `--force`         |                      | Reinstall even if the same version is installed      |
+| `--uninstall`     |                      | Remove the binary from the install directory         |
+
+**Update:** run the same command again. It replaces the binary when a newer release
+exists, and says so when you are already up to date (it compares with
+`where-is-my-mem --version`).
+
+**Uninstall:** `... | sh -s -- --uninstall` (add `--dir` if you installed elsewhere), or
+delete the binary.
+
+**While the repository is private**, anonymous downloads return 404: the script needs a
+GitHub token that can read the repository, in `GITHUB_TOKEN` or `GH_TOKEN`, or the
+[GitHub CLI](https://cli.github.com/) logged in (`gh auth login`), which it asks for a
+token. The script itself has to be fetched with the token too, for example:
+
+```bash
+gh api repos/PaoloPana/where-is-my-mem/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+```
+
+```bash
+export GITHUB_TOKEN=<token>
+curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh
+```
+
+The token is sent only to `api.github.com`. On Windows, download the zip below and put
+`where-is-my-mem.exe` in a folder on your `PATH`.
+
 ## Download
 
 Every [GitHub release](https://github.com/PaoloPana/where-is-my-mem/releases) comes with
