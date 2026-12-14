@@ -61,7 +61,8 @@ gh api repos/PaoloPana/where-is-my-mem/contents/install.sh -H 'Accept: applicati
 
 ```bash
 export GITHUB_TOKEN=<token>
-curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh
+curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github.raw' \
+  https://api.github.com/repos/PaoloPana/where-is-my-mem/contents/install.sh | sh
 ```
 
 The token is sent only to `api.github.com`. On Windows, download the zip below and put
