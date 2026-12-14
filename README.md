@@ -266,6 +266,9 @@ The scan runs in parallel and everything can be browsed while it runs:
   stays selected wherever it moves (until you pick one, the selection stays on the
   largest entry). Once the scan is
   over, sizes, order and statistics are exactly what a complete scan gives.
+- **Extensions** are counted case-insensitively. Version numbers after the extension
+  are skipped, so `libfoo.so.1.2` counts as `so` and `app.log.1` as `log`; a name with
+  only a number after its dot (`ls.1`, `python3.12`) keeps that number.
 - **Highlighting an extension** shows where its files are, as in WinDirStat: pick it with
   `e` and the arrows, with `x` on a file of that type, or with a click on its row.
   - In the treemap its files keep their colour, while every other file (and every folder
@@ -409,7 +412,7 @@ cargo fmt --check
 - [x] Rescan the selected folder
 - [x] Highlight in the treemap all files of the selected extension
 - [x] Mouse support: click, double click, wheel, path and tabs
-- [ ] Group versioned names (`libfoo.so.1.2`) under their real extension
+- [x] Group versioned names (`libfoo.so.1.2`) under their real extension
 - [ ] Lower memory per node for very large disks
 - [ ] Progress bar while the disk scan runs (or an animation on the folders being scanned)
 - [ ] Settings dialog (size mode, move to the trash or delete directly, …), saved locally
