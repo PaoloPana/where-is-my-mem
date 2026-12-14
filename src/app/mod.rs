@@ -4,6 +4,7 @@ mod cleanup;
 mod dialog;
 mod disk;
 mod docker;
+mod keys;
 mod list;
 mod mouse;
 mod scanning;
@@ -34,6 +35,7 @@ use crate::settings::Settings;
 use crate::tree::SizeMode;
 use crate::ui;
 
+use keys::FunctionAction;
 use settings::SettingsOutcome;
 
 pub struct App {
@@ -178,6 +180,16 @@ impl App {
             }
             return;
         }
+        // Function keys are shortcuts for the tabs' own keys.
+        let key = match keys::function_action(key) {
+            Some(FunctionAction::Settings) => return self.open_settings(),
+            Some(FunctionAction::Quit) => {
+                self.should_quit = true;
+                return;
+            }
+            Some(FunctionAction::Same(code)) => KeyEvent::new(code, KeyModifiers::NONE),
+            None => key,
+        };
         match key.code {
             // Esc first stops highlighting an extension, then unmarks what is
             // marked in the tab; with neither, it quits.
@@ -344,6 +356,36 @@ mod tests {
         press(&mut app, KeyCode::Char('s'));
         let dialog = app.settings_dialog.as_ref().unwrap();
         assert_eq!(dialog.draft.size_mode, SizeMode::Disk);
+    }
+
+    #[test]
+    fn function_keys_act_as_their_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Browser::start(dir.path(), ScanOptions::default(), SizeMode::Disk, Some(1));
+        let mut app = App {
+            tab: Tab::Disk,
+            disk: Box::new(disk.unwrap()),
+            docker: None,
+            tab_hitboxes: Vec::new(),
+            settings: Settings::default(),
+            settings_path: None,
+            settings_dialog: None,
+            should_quit: false,
+        };
+        press(&mut app, KeyCode::Insert);
+        assert!(
+            app.disk.marked.is_empty(),
+            "nothing to mark in an empty folder"
+        );
+        press(&mut app, KeyCode::F(9));
+        assert!(app.settings_dialog.is_some());
+        press(&mut app, KeyCode::F(10));
+        assert!(!app.should_quit, "the dialog takes the function keys too");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::F(12));
+        assert!(!app.should_quit);
+        press(&mut app, KeyCode::F(10));
+        assert!(app.should_quit);
     }
 
     #[test]
