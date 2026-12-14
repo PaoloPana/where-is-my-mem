@@ -19,6 +19,7 @@ src/
 │   ├── settings.rs      the settings dialog: rows, values, keys, clicks
 │   ├── dialog.rs        confirmation buttons: focus, keys, clicks
 │   ├── keys.rs          function keys, as shortcuts for the tabs' own keys
+│   ├── help.rs          the help: its sections of keys, scrolling
 │   ├── list.rs          selection, marks and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → one listing per directory, sent as read
@@ -39,6 +40,7 @@ src/
     ├── mod.rs           tab bar, disk tab layout, dialogs, shared helpers
     ├── treemap_view.rs  paints the treemap with half-block "pixels"
     ├── settings_view.rs the settings dialog, over either tab
+    ├── help_view.rs     the help dialog, scrolled to fit
     ├── docker_view.rs   Docker tab: views bar, shared table and details, dialog
     └── docker_view/     one file per view, and the cleanup dialog
 ```

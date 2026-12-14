@@ -16,6 +16,7 @@
 //! as the move-to-trash confirmation) are drawn on top.
 
 mod docker_view;
+mod help_view;
 mod settings_view;
 pub mod treemap_view;
 
@@ -61,6 +62,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     }
     if let Some(dialog) = &mut app.settings_dialog {
         settings_view::render(frame, dialog, app.settings_path.as_deref());
+    }
+    if let Some(help) = &mut app.help {
+        help_view::render(frame, help);
     }
 }
 
@@ -482,6 +486,7 @@ fn disk_keys(browser: &Browser, has_tabs: bool) -> Vec<(&'static str, &'static s
     }
     keys.push(("s", "settings"));
     keys.push(("q", "quit"));
+    keys.insert(0, ("F1", "help"));
     keys
 }
 

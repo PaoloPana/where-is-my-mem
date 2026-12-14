@@ -171,7 +171,11 @@ The treemap uses 24-bit colours; most modern terminals support them.
 | `Space`                | Mark or unmark the selected entry, then move down   |
 | `Esc`                  | Stop highlighting an extension, then unmark everything; with neither, quit |
 | `s`                    | Open the [settings](#settings)                      |
+| `?` / `F1`             | Help: every key and mouse action, for both tabs ⁰   |
 | `q` `Ctrl-C`           | Quit                                                |
+
+⁰ The keys of the tab you are in come first. `↑` `↓` `PgUp` `PgDn` `Home` `End` (or the
+wheel) scroll it when it does not fit; any other key or a click closes it.
 
 **Function keys**
 
@@ -180,6 +184,7 @@ keys above and below:
 
 | Key      | Same as   | Action                                                   |
 |----------|-----------|----------------------------------------------------------|
+| `F1`     | `?`       | Help                                                     |
 | `F3`     | `Enter`   | Open the selected folder (Disk tab)                      |
 | `F5`     | `r`       | Rescan the selected folder; in the Docker tab, refresh   |
 | `F8`     | `d`       | Move to the trash or delete; in the Docker tab, remove   |
@@ -187,7 +192,7 @@ keys above and below:
 | `F10`    | `q`       | Quit                                                     |
 | `Insert` | `Space`   | Mark or unmark the selected entry, then move down        |
 
-`F1` is reserved for help. Some terminals keep a few function keys for themselves (often
+Some terminals keep a few function keys for themselves (often
 `F10` and `F11`); the letter keys always work.
 
 **Disk tab**
@@ -469,7 +474,7 @@ cargo fmt --check
 - [x] Progress bar while the disk scan runs (or an animation on the folders being scanned)
 - [x] Settings dialog (size mode, move to the trash or delete directly, …), saved locally
 - [x] Standard actions on the F1–F12 keys
-- [ ] Help dialog on F1 listing the actions (move, remove, …)
+- [x] Help dialog on F1 listing the actions (move, remove, …)
 - [ ] Docker tab as a plugin, so that more plugins can be installed later
 - [ ] Trash view: empty the trash, permanently delete or restore selected files
 - [ ] Other actions on the selection: open in file manager, copy path

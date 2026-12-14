@@ -8,40 +8,54 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 pub enum FunctionAction {
     /// Acts as another key of the tabs.
     Same(KeyCode),
+    /// Opens the help.
+    Help,
     /// Opens the settings dialog.
     Settings,
     /// Quits.
     Quit,
 }
 
-/// A function key and what it does.
+/// A function key and what it does, for the key handling and the help.
 #[derive(Debug, Clone, Copy)]
 pub struct FunctionKey {
     pub number: u8,
     pub action: FunctionAction,
+    /// What it does, in a few words, for the help.
+    pub label: &'static str,
 }
 
 /// The function keys in use; the others do nothing.
-pub const FUNCTION_KEYS: [FunctionKey; 5] = [
+pub const FUNCTION_KEYS: [FunctionKey; 6] = [
+    FunctionKey {
+        number: 1,
+        action: FunctionAction::Help,
+        label: "help",
+    },
     FunctionKey {
         number: 3,
         action: FunctionAction::Same(KeyCode::Enter),
+        label: "open the selected folder",
     },
     FunctionKey {
         number: 5,
         action: FunctionAction::Same(KeyCode::Char('r')),
+        label: "rescan; in Docker, refresh",
     },
     FunctionKey {
         number: 8,
         action: FunctionAction::Same(KeyCode::Char('d')),
+        label: "trash or delete; in Docker, remove",
     },
     FunctionKey {
         number: 9,
         action: FunctionAction::Settings,
+        label: "settings",
     },
     FunctionKey {
         number: 10,
         action: FunctionAction::Quit,
+        label: "quit",
     },
 ];
 
@@ -73,6 +87,7 @@ mod tests {
             action(KeyCode::F(8)),
             Some(FunctionAction::Same(KeyCode::Char('d')))
         );
+        assert_eq!(action(KeyCode::F(1)), Some(FunctionAction::Help));
         assert_eq!(action(KeyCode::F(9)), Some(FunctionAction::Settings));
         assert_eq!(action(KeyCode::F(10)), Some(FunctionAction::Quit));
         assert_eq!(
