@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Disk usage analyzer for the terminal, inspired by WinDirStat"
+license = "MIT"
 
 [dependencies]
 anyhow = "1.0.105"
