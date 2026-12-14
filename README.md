@@ -1,11 +1,14 @@
 # where-is-my-mem
 
 A disk usage analyzer for the terminal, inspired by [WinDirStat](https://windirstat.net/):
-a folder list, an extensions list and a treemap of what takes space on your disk, plus a
+a folder list, an extensions list and a treemap of what takes space on your disk (select
+an extension to highlight all its files in the treemap), plus a
 **Docker** tab that shows which images, containers, volumes and build cache can be
 cleaned up.
 
 ![The Disk tab: folder list, extensions and treemap of a sample directory](docs/screenshots/disk.png)
+
+![The jpg files highlighted in the treemap, everything else dimmed](docs/screenshots/highlight.png)
 
 ![The Docker tab: images by size, with the containers that use them](docs/screenshots/docker.png)
 
@@ -166,7 +169,7 @@ The treemap uses 24-bit colours; most modern terminals support them.
 | `PgUp` `PgDn`          | Move by one page                                    |
 | `Home` `End` / `g` `G` | First / last entry                                  |
 | `Space`                | Mark or unmark the selected entry, then move down   |
-| `Esc`                  | Unmark everything; with nothing marked, quit        |
+| `Esc`                  | Stop highlighting an extension, then unmark everything; with neither, quit |
 | `q` `Ctrl-C`           | Quit                                                |
 
 **Disk tab**
@@ -179,9 +182,14 @@ The treemap uses 24-bit colours; most modern terminals support them.
 | `d` / `Delete`        | Move the marked entries, or the selected one, to the trash ¹             |
 | `r`                   | Rescan the selected folder, or the current one when a file is selected ² |
 | `R`                   | Rescan the current folder; in the top folder, everything ²               |
+| `e`                   | Move the keys to the extensions table and back ³                         |
+| `x`                   | Highlight the extension of the selected file; again, stop                |
 
 ¹ Asks for confirmation; waits until the scan or rescan is over.
 ² Once the first scan is over; one rescan at a time.
+³ In the extensions table the navigation keys (`↑` `↓` `k` `j` `PgUp` `PgDn` `Home` `End`
+`g` `G`) highlight another extension, and `Enter` or `e` go back to the folder list keeping
+the highlight; other keys act as usual. Entering with nothing highlighted picks the first row.
 
 **Docker tab**
 
@@ -222,6 +230,8 @@ An open dialog takes every key; other keys do nothing. So `d`, `p` or `c` follow
 | Click in the treemap           | Select the entry under the pointer                              |
 | Right click in list or treemap | Go to the parent folder                                         |
 | Click a folder in the path     | Go to that folder (path at the top of the screen)               |
+| Click an extension             | Highlight its files; on the highlighted one, stop               |
+| Wheel over the extensions      | Highlight another extension                                     |
 
 - Rescanning has no mouse action on purpose: it may read the disk for a long time, so a
   stray click should not start it.
@@ -256,6 +266,17 @@ The scan runs in parallel and everything can be browsed while it runs:
   stays selected wherever it moves (until you pick one, the selection stays on the
   largest entry). Once the scan is
   over, sizes, order and statistics are exactly what a complete scan gives.
+- **Highlighting an extension** shows where its files are, as in WinDirStat: pick it with
+  `e` and the arrows, with `x` on a file of that type, or with a click on its row.
+  - In the treemap its files keep their colour, while every other file (and every folder
+    too small to show its contents) turns dim grey, so the selection's white border and
+    the marks' yellow ones stay easy to see.
+  - Its row in the extensions table is drawn in its colour, and the treemap's title says
+    how many of its files the current folder holds (counting the folders below), with
+    their size and share of the folder.
+  - It stays while you move between folders, mark, switch the size mode or rescan, and
+    follows the extension when the table is re-ranked. `Esc` stops it (before unmarking),
+    and so does moving the last files of that extension to the trash.
 - **Moving to the trash** (`d`) waits for the scan to finish, and `d` says so: the dialog
   would show partial sizes and the scanner may still be reading the folders that would go.
   Marks made meanwhile are kept. The app never deletes files directly: they go to the
@@ -387,7 +408,7 @@ cargo fmt --check
 - [ ] Other actions on the selection: open in file manager, copy path
 - [x] Show the tree progressively while scanning
 - [x] Rescan the selected folder
-- [ ] Highlight in the treemap all files of the selected extension
+- [x] Highlight in the treemap all files of the selected extension
 - [x] Mouse support: click, double click, wheel, path and tabs
 - [ ] Group versioned names (`libfoo.so.1.2`) under their real extension
 - [ ] Lower memory per node for very large disks

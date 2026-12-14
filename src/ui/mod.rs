@@ -273,31 +273,52 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     }
 }
 
-fn render_extensions(frame: &mut Frame, area: Rect, browser: &Browser) {
+/// The extensions of the whole scan, largest first. The highlighted one is
+/// drawn in its own colour; while the table has the keys, its frame is cyan
+/// and it scrolls to keep that row in view.
+fn render_extensions(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let root_total = browser.tree.node(browser.tree.root()).size(browser.mode);
-    let block = Block::bordered().title(" Extensions ");
-    let height = block.inner(area).height.saturating_sub(1) as usize;
+    let mut block = Block::bordered().title(" Extensions ");
+    if browser.extensions_focused {
+        block = block
+            .border_style(Style::new().fg(Color::Cyan))
+            .title(Line::from(" ↑↓ highlight · enter back ").right_aligned());
+    }
+    let row_area = rows_below_header(block.inner(area));
+    browser.hitboxes.extensions = row_area;
+    let height = row_area.height as usize;
+    browser.ext_height = height;
+    let highlighted = browser.highlight_rank();
+    if let Some(rank) = highlighted {
+        browser.ext_offset = scroll_into_view(rank, browser.ext_offset, height);
+    }
+    let count = browser.extensions.stats().len();
+    browser.ext_offset = browser.ext_offset.min(count.saturating_sub(height));
 
     let rows = browser
         .extensions
         .stats()
         .iter()
-        .take(height)
         .enumerate()
+        .skip(browser.ext_offset)
+        .take(height)
         .map(|(rank, stat)| {
             let size = stat.size(browser.mode);
-            Row::new(vec![
-                Cell::from(Span::styled(
-                    "██",
-                    Style::new().fg(browser.extensions.color_at(rank)),
-                )),
+            let color = browser.extensions.color_at(rank);
+            let row = Row::new(vec![
+                Cell::from(Span::styled("██", Style::new().fg(color))),
                 Cell::from(stat.label().to_owned()),
                 Cell::from(Line::from(human_size(size)).right_aligned()),
                 Cell::from(
                     Line::from(format!("{:.1}%", percent(size, root_total))).right_aligned(),
                 ),
                 Cell::from(Line::from(human_count(stat.files)).right_aligned()),
-            ])
+            ]);
+            if highlighted == Some(rank) {
+                row.style(Style::new().fg(Color::Black).bg(color).bold())
+            } else {
+                row
+            }
         });
     let header = Row::new(vec![
         Cell::from(""),
@@ -323,16 +344,47 @@ fn render_extensions(frame: &mut Frame, area: Rect, browser: &Browser) {
     frame.render_widget(table, area);
 }
 
+/// The treemap, titled with the selected entry's path and, while an
+/// extension is highlighted, how much of the current folder it takes.
 fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let title = match browser.selected_id() {
         Some(id) => format!(" Treemap · {} ", browser.tree.path(id).display()),
         None => " Treemap ".to_owned(),
     };
-    let block = Block::new().borders(Borders::TOP).title(title);
+    let mut block = Block::new().borders(Borders::TOP).title(title);
+    if let Some(summary) = highlight_summary(browser) {
+        block = block.title(summary.right_aligned());
+    }
     let inner = block.inner(area);
     browser.hitboxes.treemap = inner;
     frame.render_widget(block, area);
     treemap_view::render(frame.buffer_mut(), inner, browser);
+}
+
+/// `■ jpg: 340 files, 1.2 GiB · 12.3% of this folder`, for the current
+/// folder and below, with the extension's colour.
+fn highlight_summary(browser: &mut Browser) -> Option<Line<'static>> {
+    let total = browser.highlight_total()?;
+    let ext = browser.highlight.as_deref()?;
+    let label = if ext.is_empty() { "(none)" } else { ext };
+    let color = browser.extensions.color_of(ext);
+    let folder = browser.tree.node(browser.current).size(browser.mode);
+    let text = if total.files == 0 {
+        format!(" {label}: none in this folder ")
+    } else {
+        let size = total.size(browser.mode);
+        format!(
+            " {label}: {} {}, {} · {:.1}% of this folder ",
+            human_count(total.files),
+            if total.files == 1 { "file" } else { "files" },
+            human_size(size),
+            percent(size, folder),
+        )
+    };
+    Some(Line::from(vec![
+        Span::styled(" ■", Style::new().fg(color)),
+        Span::raw(text).bold(),
+    ]))
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: bool) {
@@ -341,21 +393,7 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
         frame.render_widget(status_line(status), area);
         return;
     }
-    let mut keys = vec![
-        ("↑↓", "move"),
-        ("←→", "up/open"),
-        ("a", "size mode"),
-        ("space", "mark"),
-    ];
-    // Moving to the trash and rescanning wait for the scan to finish.
-    if !browser.is_scanning() && !browser.is_rescanning() {
-        keys.push(("d", "trash"));
-        keys.push(("r/R", "rescan"));
-    }
-    if has_tabs {
-        keys.push(("⇥", "docker"));
-    }
-    keys.push(("q", "quit"));
+    let keys = disk_keys(browser, has_tabs);
 
     let summary = match (&browser.scan, &browser.rescan) {
         (ScanState::Running(job), _) => scan_progress(job, "Scanning"),
@@ -382,6 +420,40 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
     .areas(area);
     frame.render_widget(fitting_key_hints(&keys, left.width), left);
     frame.render_widget(Paragraph::new(summary).alignment(Alignment::Right), right);
+}
+
+/// The key hints of the disk tab's footer, most useful first: those that
+/// do not fit are left out from the end.
+fn disk_keys(browser: &Browser, has_tabs: bool) -> Vec<(&'static str, &'static str)> {
+    if browser.extensions_focused {
+        return vec![
+            ("↑↓", "highlight"),
+            ("e/enter", "folders"),
+            ("esc", "clear"),
+            ("←→", "up/open"),
+            ("q", "quit"),
+        ];
+    }
+    let mut keys = vec![
+        ("↑↓", "move"),
+        ("←→", "up/open"),
+        ("a", "size mode"),
+        ("space", "mark"),
+    ];
+    // Moving to the trash and rescanning wait for the scan to finish.
+    if !browser.is_scanning() && !browser.is_rescanning() {
+        keys.push(("d", "trash"));
+        keys.push(("r/R", "rescan"));
+    }
+    keys.push(("e", "exts"));
+    if browser.highlight.is_some() {
+        keys.push(("esc", "clear highlight"));
+    }
+    if has_tabs {
+        keys.push(("⇥", "docker"));
+    }
+    keys.push(("q", "quit"));
+    keys
 }
 
 /// What a scan found so far, for the footer while it runs.
@@ -593,9 +665,11 @@ fn key_hint(key: &str) -> Span<'static> {
 /// A footer line of `key action` pairs.
 fn key_hints(keys: &[(&str, &str)]) -> Line<'static> {
     let mut spans = Vec::new();
-    for (key, action) in keys {
+    for (i, (key, action)) in keys.iter().enumerate() {
+        // Two spaces between hints, none after the last one.
+        let gap = if i + 1 < keys.len() { "  " } else { "" };
         spans.push(key_hint(key));
-        spans.push(Span::raw(format!(" {action}  ")));
+        spans.push(Span::raw(format!(" {action}{gap}")));
     }
     Line::from(spans)
 }
@@ -752,9 +826,10 @@ mod tests {
     fn key_hints_that_do_not_fit_are_left_out_whole() {
         let keys = [("a", "size mode"), ("r/R", "rescan"), ("q", "quit")];
         let width = |n: u16| fitting_key_hints(&keys, n).width();
-        assert_eq!(width(100), 15 + 14 + 10);
-        assert_eq!(width(38), 15 + 14);
-        assert_eq!(width(14), 0);
+        assert_eq!(width(100), 15 + 14 + 8);
+        assert_eq!(width(36), 15 + 12, "without the gap after the last one");
+        assert_eq!(width(13), 13);
+        assert_eq!(width(12), 0);
     }
 
     #[test]

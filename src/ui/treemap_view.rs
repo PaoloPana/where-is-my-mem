@@ -6,15 +6,20 @@
 //! square. Files are coloured by extension and shaded like a cushion so
 //! that neighbours with the same colour stay distinguishable.
 //!
+//! While an extension is highlighted, its files keep their colour and every
+//! other file, and the folders too small to show their contents, are drawn
+//! in dim grey; the selection and mark borders stay bright on top.
+//!
 //! Painting walks the whole visible subtree, so the result is cached and
-//! only rebuilt when the directory, size mode or area changes.
+//! only rebuilt when the directory, size mode, highlighted extension or
+//! area changes (the app also drops it when what it shows changed).
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect as Area;
 use ratatui::style::{Color, Style};
 
 use crate::app::Browser;
-use crate::extensions::ExtensionTable;
+use crate::extensions::{ExtensionTable, extension_of};
 use crate::tree::{NodeId, SizeMode, Tree};
 use crate::treemap::{Rect, squarify};
 
@@ -27,12 +32,22 @@ const SELECTION: Color = Color::Rgb(0xff, 0xff, 0xff);
 /// Border of marked entries, like the check mark in the list.
 const MARKED: Color = Color::Rgb(0xf0, 0xc8, 0x40);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Dimmed colours are squeezed into a narrow band of dark greys, so that
+/// even the darkest highlighted colour stands out against the brightest
+/// dimmed one: grey = `DIM_BASE + DIM_SCALE × luma`, ...
+const DIM_BASE: f64 = 24.0;
+const DIM_SCALE: f64 = 0.2;
+/// ... plus this share of the colour's own hue, so the map stays readable.
+const DIM_HUE: f64 = 0.12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheKey {
     dir: NodeId,
     mode: SizeMode,
     width: u16,
     height: u16,
+    /// The highlighted extension, if any.
+    highlight: Option<String>,
 }
 
 pub struct TreemapCache {
@@ -143,6 +158,21 @@ impl Canvas {
     }
 }
 
+/// `color` greyed out and darkened, for what the highlight leaves out: it
+/// keeps a trace of its hue so the map's structure stays readable.
+fn dim(color: Color) -> Color {
+    match color {
+        Color::Rgb(r, g, b) => {
+            let (r, g, b) = (f64::from(r), f64::from(g), f64::from(b));
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            let grey = DIM_BASE + DIM_SCALE * luma;
+            let mix = |c: f64| (grey + (c - luma) * DIM_HUE).round().clamp(0.0, 255.0) as u8;
+            Color::Rgb(mix(r), mix(g), mix(b))
+        }
+        other => other,
+    }
+}
+
 fn shade(color: Color, factor: f64) -> Color {
     match color {
         Color::Rgb(r, g, b) => {
@@ -164,6 +194,7 @@ pub fn render(buf: &mut Buffer, area: Area, browser: &mut Browser) {
         mode: browser.mode,
         width: area.width,
         height: area.height,
+        highlight: browser.highlight.clone(),
     };
     if browser
         .treemap
@@ -213,7 +244,13 @@ fn build(tree: &Tree, extensions: &ExtensionTable, key: CacheKey) -> TreemapCach
     let (width, height) = (key.width as usize, key.height as usize * 2);
     let mut canvas = Canvas::new(width, height);
     let bounds = Rect::new(0.0, 0.0, width as f64, height as f64);
-    let entry_rects = paint_dir(&mut canvas, tree, extensions, key.mode, key.dir, bounds);
+    let style = Painter {
+        tree,
+        extensions,
+        mode: key.mode,
+        highlight: key.highlight.as_deref(),
+    };
+    let entry_rects = style.paint_dir(&mut canvas, key.dir, bounds);
     TreemapCache {
         key,
         canvas,
@@ -221,37 +258,60 @@ fn build(tree: &Tree, extensions: &ExtensionTable, key: CacheKey) -> TreemapCach
     }
 }
 
-/// Paints the children of `dir` inside `bounds` and returns their pixel rectangles.
-fn paint_dir(
-    canvas: &mut Canvas,
-    tree: &Tree,
-    extensions: &ExtensionTable,
+/// What painting a treemap needs to know besides the canvas.
+struct Painter<'a> {
+    tree: &'a Tree,
+    extensions: &'a ExtensionTable,
     mode: SizeMode,
-    dir: NodeId,
-    bounds: Rect,
-) -> Vec<PixelRect> {
-    let children = tree.children(dir);
-    let sizes: Vec<u64> = children.iter().map(|&c| tree.node(c).size(mode)).collect();
-    let rects = squarify(&sizes, bounds);
+    highlight: Option<&'a str>,
+}
 
-    let mut pixel_rects = Vec::with_capacity(children.len());
-    for (&child, rect) in children.iter().zip(&rects) {
-        let px = PixelRect::snap(rect, canvas.width, canvas.height);
-        pixel_rects.push(px);
-        if px.is_empty() {
-            continue;
+impl Painter<'_> {
+    /// Paints the children of `dir` inside `bounds` and returns their pixel rectangles.
+    fn paint_dir(&self, canvas: &mut Canvas, dir: NodeId, bounds: Rect) -> Vec<PixelRect> {
+        let tree = self.tree;
+        let children = tree.children(dir);
+        let sizes: Vec<u64> = children
+            .iter()
+            .map(|&c| tree.node(c).size(self.mode))
+            .collect();
+        let rects = squarify(&sizes, bounds);
+
+        let mut pixel_rects = Vec::with_capacity(children.len());
+        for (&child, rect) in children.iter().zip(&rects) {
+            let px = PixelRect::snap(rect, canvas.width, canvas.height);
+            pixel_rects.push(px);
+            if px.is_empty() {
+                continue;
+            }
+            let node = tree.node(child);
+            if node.is_dir() && !node.children.is_empty() && px.width() >= 2 && px.height() >= 2 {
+                canvas.fill(px, DIR_FILL);
+                self.paint_dir(canvas, child, *rect);
+            } else if node.is_dir() {
+                canvas.cushion(px, self.dimmed(DIR_COLOR, false));
+            } else {
+                canvas.cushion(px, self.file_color(&extension_of(&node.name)));
+            }
         }
-        let node = tree.node(child);
-        if node.is_dir() && !node.children.is_empty() && px.width() >= 2 && px.height() >= 2 {
-            canvas.fill(px, DIR_FILL);
-            paint_dir(canvas, tree, extensions, mode, child, *rect);
-        } else if node.is_dir() {
-            canvas.cushion(px, DIR_COLOR);
+        pixel_rects
+    }
+
+    /// Colour of a file with extension `ext`: its own, unless another
+    /// extension is highlighted.
+    fn file_color(&self, ext: &str) -> Color {
+        let lit = self.highlight.is_none_or(|h| h == ext);
+        self.dimmed(self.extensions.color_of(ext), lit)
+    }
+
+    /// `color`, dimmed when an extension is highlighted and this is not it.
+    fn dimmed(&self, color: Color, lit: bool) -> Color {
+        if self.highlight.is_some() && !lit {
+            dim(color)
         } else {
-            canvas.cushion(px, extensions.color_for(&node.name));
+            color
         }
     }
-    pixel_rects
 }
 
 #[cfg(test)]
@@ -289,6 +349,7 @@ mod tests {
                 mode: SizeMode::Disk,
                 width: 10,
                 height: 2,
+                highlight: None,
             },
             canvas: Canvas::new(10, 4),
             entry_rects: vec![
@@ -326,6 +387,97 @@ mod tests {
             cache.entry_at(NodeId::for_tests(1), SizeMode::Disk, 2, 1),
             None
         );
+    }
+
+    #[test]
+    fn dimming_greys_out_and_darkens() {
+        let Color::Rgb(r, g, b) = dim(Color::Rgb(0xe1, 0x57, 0x59)) else {
+            panic!("not rgb");
+        };
+        assert!(r.max(g).max(b) < 0x60, "darker");
+        // The brightest colour dimmed stays darker than the darkest of the palette.
+        let Color::Rgb(w, _, _) = dim(Color::Rgb(0xff, 0xff, 0xff)) else {
+            panic!("not rgb");
+        };
+        assert!(w < 0x50);
+        assert!(r.abs_diff(g) < 0x20 && r.abs_diff(b) < 0x20, "nearly grey");
+        assert!(r > g, "a trace of the hue");
+    }
+
+    /// A 20×10-pixel map of `/x` with one file per extension.
+    fn painted(highlight: Option<&str>) -> (TreemapCache, ExtensionTable) {
+        use crate::extensions::tally;
+        use crate::scan::Entry;
+        use crate::tree::test_support::{build as build_tree, dir, file};
+
+        let tree = build_tree(
+            dir(
+                "/x",
+                vec![
+                    file("a.mp4", 600, 600),
+                    file("b.txt", 300, 300),
+                    dir("empty", vec![]),
+                ],
+            ),
+            SizeMode::Disk,
+        );
+        let entries: Vec<Entry> = tree
+            .children(tree.root())
+            .iter()
+            .map(|&id| {
+                let node = tree.node(id);
+                Entry {
+                    name: node.name.to_os_string(),
+                    kind: node.kind,
+                    apparent: node.apparent,
+                    disk: node.disk,
+                }
+            })
+            .collect();
+        let mut extensions = ExtensionTable::default();
+        extensions.merge(tally(&entries));
+        extensions.sort(SizeMode::Disk);
+        let key = CacheKey {
+            dir: tree.root(),
+            mode: SizeMode::Disk,
+            width: 20,
+            height: 5,
+            highlight: highlight.map(str::to_owned),
+        };
+        (build(&tree, &extensions, key), extensions)
+    }
+
+    /// Whether two colours differ by rounding at most.
+    fn close(a: Color, b: Color) -> bool {
+        match (a, b) {
+            (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+                r1.abs_diff(r2) <= 2 && g1.abs_diff(g2) <= 2 && b1.abs_diff(b2) <= 2
+            }
+            _ => a == b,
+        }
+    }
+
+    /// The colour at the centre of entry `index`'s rectangle.
+    fn centre(cache: &TreemapCache, index: usize) -> Color {
+        let r = cache.entry_rects[index];
+        cache.canvas.get((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+    }
+
+    #[test]
+    fn highlighting_dims_the_other_extensions() {
+        let (plain, extensions) = painted(None);
+        let (lit, _) = painted(Some("txt"));
+        assert_eq!(lit.entry_rects, plain.entry_rects, "same layout");
+        assert_eq!(centre(&lit, 1), centre(&plain, 1), "txt keeps its colour");
+        assert!(
+            close(centre(&plain, 0), extensions.color_of("mp4")),
+            "brightest at the centre"
+        );
+        assert!(close(centre(&lit, 0), dim(extensions.color_of("mp4"))));
+        assert_ne!(centre(&lit, 2), centre(&plain, 2), "folders are dimmed too");
+
+        let (none, _) = painted(Some("iso"));
+        assert!(close(centre(&none, 1), dim(extensions.color_of("txt"))));
     }
 
     #[test]

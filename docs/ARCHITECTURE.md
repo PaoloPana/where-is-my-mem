@@ -13,6 +13,7 @@ src/
 │   ├── scanning.rs      disk scan in the background, its listings added to the tree
 │   ├── disk.rs          disk tab: navigation, size modes, move to trash, growing while scanning
 │   ├── disk/rescan.rs   reading a folder again, and finding the user's place in it
+│   ├── disk/highlight.rs highlighting an extension: the table's cursor, its total here
 │   ├── docker.rs        Docker tab: views, background loading, removals
 │   ├── cleanup.rs       the cleanup dialog and its background job
 │   ├── dialog.rs        confirmation buttons: focus, keys, clicks
@@ -109,9 +110,24 @@ src/
 
 - The squarified algorithm lays out the rectangles. Each terminal cell shows two vertical
   pixels with `▀`; files get a cushion-like shading so neighbours stay distinct.
-- The painted map is cached and rebuilt only when the folder, the size mode or the window
-  size change, or, while scanning, when the folder shown grew or the extension colours
-  changed.
+- The painted map is cached and rebuilt only when the folder, the size mode, the
+  highlighted extension or the window size change, or, while scanning, when the folder
+  shown grew or the extension colours changed.
+
+### Highlighting an extension
+
+- The highlight names the extension, not a row of the table, so it survives re-ranking
+  (colours shift while scanning and after a size mode toggle) and a rescan that drops the
+  extension for a while. It is forgotten only when, with nothing being read, no file has
+  it any more.
+- Dimmed colours are squeezed into a narrow band of dark greys with a trace of their hue,
+  so even the darkest palette colour stands out against the brightest dimmed one.
+- Painting a highlighted map costs the same as a plain one: each visible file's extension
+  is already read to colour it.
+- The total in the treemap's title walks the whole current folder, comparing extensions
+  without allocating (about 40 ms for 2 million files). It is kept until the folder, the
+  extension or the folder's contents change, and while the scan or a rescan adds entries
+  it is counted again at most once a second.
 
 ### Move to trash
 

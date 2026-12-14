@@ -151,7 +151,9 @@ impl App {
             return;
         }
         match key.code {
-            // Esc first unmarks what is marked in the tab; with nothing marked it quits.
+            // Esc first stops highlighting an extension, then unmarks what is
+            // marked in the tab; with neither, it quits.
+            KeyCode::Esc if self.tab == Tab::Disk && self.disk.clear_highlight() => {}
             KeyCode::Esc if self.clear_marks() => {}
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
             KeyCode::Tab | KeyCode::BackTab => self.switch_to(match self.tab {
@@ -203,5 +205,39 @@ impl App {
             (Tab::Docker, Some(docker)) => docker.handle_mouse(mouse),
             (Tab::Docker, None) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn esc(app: &mut App) {
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn esc_clears_the_highlight_then_the_marks_then_quits() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Browser::start(dir.path(), ScanOptions::default(), SizeMode::Disk, Some(1));
+        let mut app = App {
+            tab: Tab::Disk,
+            disk: Box::new(disk.unwrap()),
+            docker: None,
+            tab_hitboxes: Vec::new(),
+            should_quit: false,
+        };
+        let root = app.disk.tree.root();
+        app.disk.marked.insert(root);
+        app.disk.highlight = Some("txt".into());
+
+        esc(&mut app);
+        assert_eq!(app.disk.highlight, None);
+        assert!(!app.disk.marked.is_empty());
+        esc(&mut app);
+        assert!(app.disk.marked.is_empty());
+        assert!(!app.should_quit);
+        esc(&mut app);
+        assert!(app.should_quit);
     }
 }
