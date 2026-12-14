@@ -1,0 +1,118 @@
+# Builds the binaries for every supported platform when a release is
+# published, and attaches the archives and their SHA-256 checksums to it.
+#
+# To test it, publish a pre-release, or create a draft release for a tag that
+# is already pushed and run this workflow by hand with that tag (Actions >
+# Release > Run workflow). Running it again replaces the files.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of an existing release to build and attach binaries to
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Strip symbols from the release binaries: smaller downloads.
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl binaries; the ARM ones are cross-linked with rust-lld
+          # (see .cargo/config.toml), so no C cross toolchain is needed.
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04, run: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04, run: false }
+          - { target: armv7-unknown-linux-musleabihf, os: ubuntu-24.04, run: false }
+          - { target: x86_64-apple-darwin, os: macos-15-intel, run: true }
+          - { target: aarch64-apple-darwin, os: macos-15, run: true }
+          - { target: x86_64-pc-windows-msvc, os: windows-2025, run: true }
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target "${{ matrix.target }}"
+          rustup default stable
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check the tag against Cargo.toml
+        shell: bash
+        run: |
+          crate_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ "${TAG#v}" != "$crate_version" ]]; then
+            echo "::warning::Tag $TAG does not match the version in Cargo.toml ($crate_version)"
+          fi
+
+      - name: Build
+        shell: bash
+        run: cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Smoke test
+        if: matrix.run
+        shell: bash
+        run: target/${{ matrix.target }}/release/where-is-my-mem --version
+
+      - name: Package
+        shell: bash
+        run: .github/scripts/package.sh "$TAG" "${{ matrix.target }}" dist
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  upload:
+    name: Upload to the release
+    # Only when every target built: a release gets all its binaries or none.
+    # After a failure, "Re-run failed jobs" builds the rest and uploads.
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          cat ./*.sha256 > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
