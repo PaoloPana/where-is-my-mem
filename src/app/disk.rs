@@ -1,5 +1,10 @@
 //! The disk tab: navigation, size modes, marking entries and moving them
-//! to the trash, while the scan fills the tree and after.
+//! to the trash, while the scan fills the tree and after, and reading
+//! folders again.
+
+mod rescan;
+
+pub use rescan::Rescan;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -44,6 +49,11 @@ pub struct Browser {
     /// Number of visible rows in the list, as of the last render.
     pub list_height: usize,
     pub scan: ScanState,
+    /// A folder being read again, once the scan is over.
+    pub rescan: Option<Rescan>,
+    /// How the scan was run, to read folders again the same way.
+    opts: ScanOptions,
+    threads: Option<usize>,
     pub treemap: Option<TreemapCache>,
     /// Dialog shown on top of the screen; it receives all keys while open.
     pub overlay: Option<Overlay>,
@@ -106,8 +116,11 @@ impl Browser {
         mode: SizeMode,
         threads: Option<usize>,
     ) -> Result<Self> {
-        let (tree, job) = ScanJob::start(root, opts, threads)?;
-        Ok(Browser::new(tree, ScanState::Running(job), mode))
+        let (tree, job) = ScanJob::start(root, opts.clone(), threads)?;
+        let mut browser = Browser::new(tree, ScanState::Running(job), mode);
+        browser.opts = opts;
+        browser.threads = threads;
+        Ok(browser)
     }
 
     fn new(tree: Tree, scan: ScanState, mode: SizeMode) -> Self {
@@ -121,6 +134,9 @@ impl Browser {
             list_offset: 0,
             list_height: 1,
             scan,
+            rescan: None,
+            opts: ScanOptions::default(),
+            threads: None,
             treemap: None,
             overlay: None,
             status: None,
@@ -134,15 +150,18 @@ impl Browser {
         matches!(self.scan, ScanState::Running(_))
     }
 
-    /// Whether the scan found more than has been added to the tree yet.
+    /// Whether the scan or a rescan found more than has been added to the
+    /// tree yet.
     pub(super) fn scan_is_behind(&self) -> bool {
         matches!(&self.scan, ScanState::Running(job) if job.is_behind())
+            || self.rescan.as_ref().is_some_and(|r| r.job.is_behind())
     }
 
-    /// Adds what the scan found since the last call, re-sorts what grew and
-    /// keeps the current folder, the selected entry and the marks. Fails
-    /// only if the scan thread crashed.
+    /// Adds what the scan or a rescan found since the last call, re-sorts
+    /// what grew and keeps the current folder, the selected entry and the
+    /// marks. Fails only if the scan thread crashed.
     pub(super) fn check_scan(&mut self) -> Result<()> {
+        self.check_rescan()?;
         let ScanState::Running(job) = &mut self.scan else {
             return Ok(());
         };
@@ -152,6 +171,7 @@ impl Browser {
             Received::Finished => Some(ScanState::Done {
                 time: job.started.elapsed(),
                 errors: job.errors(),
+                entries: self.tree.len() as u64,
             }),
         };
         self.show_growth();
@@ -206,6 +226,8 @@ impl Browser {
             KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => self.go_up(),
             KeyCode::Char('a') => self.toggle_mode(),
             KeyCode::Char('d') | KeyCode::Delete => self.ask_trash(),
+            KeyCode::Char('r') => self.rescan_selected(),
+            KeyCode::Char('R') => self.start_rescan(self.current),
             KeyCode::Char(' ') => {
                 if let Some(id) = self.selected_id() {
                     self.toggle_mark(id);
@@ -256,11 +278,12 @@ impl Browser {
         }
     }
 
-    /// Unmarks everything; false if nothing was marked.
+    /// Unmarks everything, including marks a rescan has yet to find
+    /// again; false if nothing was marked.
     pub(super) fn clear_marks(&mut self) -> bool {
         let had_marks = !self.marked.is_empty();
         self.marked.clear();
-        had_marks
+        self.clear_pending_marks() || had_marks
     }
 
     /// Wheel scrolls, a click selects, a double click opens a folder, a
@@ -386,14 +409,21 @@ impl Browser {
     /// Asks to move the marked entries to the trash, or the selected one
     /// when nothing is marked.
     ///
-    /// Refused while the scan runs: the dialog would show partial sizes,
-    /// and the scanner may still be reading the folders that would go.
+    /// Refused while the scan or a rescan runs: the dialog would show
+    /// partial sizes, and the scanner may still be reading the folders that
+    /// would go.
     fn ask_trash(&mut self) {
-        if self.is_scanning() {
-            self.status = Some(Status::Error(
-                "Wait for the scan to finish to move entries to the trash: sizes are still partial"
-                    .to_owned(),
-            ));
+        let running = if self.is_scanning() {
+            Some("scan")
+        } else if self.is_rescanning() {
+            Some("rescan")
+        } else {
+            None
+        };
+        if let Some(running) = running {
+            self.status = Some(Status::Error(format!(
+                "Wait for the {running} to finish to move entries to the trash: sizes are still partial"
+            )));
             return;
         }
         let items = if self.marked.is_empty() {
@@ -479,19 +509,28 @@ impl Browser {
 
         let mut moved = Vec::new();
         let mut failures = Vec::new();
-        let mut freed = 0;
+        let mut orphans = Vec::new();
+        let total_before = self.tree.node(self.tree.root()).size(self.mode);
         for (item, result) in job.items.iter().zip(results) {
             match result {
                 Ok(()) => {
-                    freed += self.tree.node(item.id).size(self.mode);
                     self.extensions
                         .remove_subtree(&self.tree, item.id, self.mode);
-                    self.tree.detach(item.id, self.mode);
+                    orphans.extend(self.tree.detach(item.id, self.mode));
                     moved.push(item.path.as_path());
                 }
                 Err(e) => failures.push((item.path.as_path(), e)),
             }
         }
+        // A file still linked elsewhere in the tree is counted there now.
+        for id in self.tree.settle_links(orphans) {
+            let node = self.tree.node(id);
+            self.extensions
+                .add_size(&node.name, node.apparent, node.disk);
+        }
+        self.tree.sort_grown(self.mode);
+        self.extensions.sort(self.mode);
+        let freed = total_before - self.tree.node(self.tree.root()).size(self.mode);
         if !moved.is_empty() {
             self.treemap = None;
             // What went no longer needs a mark; what failed stays marked.
@@ -613,6 +652,7 @@ mod tests {
         let done = ScanState::Done {
             time: Duration::ZERO,
             errors: 0,
+            entries: 0,
         };
         let mut browser = Browser::new(tree, done, SizeMode::Disk);
         let ids: Vec<NodeId> = browser.tree.descendants(browser.tree.root()).collect();

@@ -93,6 +93,8 @@ Options:
 | `Backspace` `←` / `h`  | Go to the parent folder                                 |
 | `a`                    | Toggle disk usage / apparent size                       |
 | `d` / `Delete`         | Move the marked entries, or the selected one, to the trash (asks for confirmation; once the scan is over) |
+| `r`                    | Rescan the selected folder, or the current one when a file is selected (once the scan is over) |
+| `R`                    | Rescan the current folder; in the top folder, everything |
 | **Docker tab**         |                                                         |
 | `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
 | `d` / `Delete`         | Remove the marked images or stopped containers, or delete the marked unused volumes; with nothing marked, the selected one (asks for confirmation) |
@@ -118,6 +120,9 @@ Options:
 | Right click in list or treemap | Go to the parent folder                        |
 | Click a folder in the path     | Go to that folder (path at the top of the screen) |
 
+Rescanning has no mouse action on purpose: it reads the disk again, possibly for a long
+time, so it is not something a stray click should start.
+
 While the app uses the mouse, most terminals still select text with `Shift` held down
 (`Option` in iTerm2), and some reserve `Ctrl` + click: use `Space` there to mark. Start
 with `--no-mouse` to leave the mouse to the terminal entirely. While a dialog is open,
@@ -142,6 +147,27 @@ selection stays on the largest entry. Moving to the trash waits for the scan to 
 `d` then says so, because the dialog would show partial sizes and the scanner may still
 be reading the folders that would go. Marks made meanwhile are kept for then. Once the
 scan is over, sizes, order and statistics are exactly what a complete scan gives.
+
+**Rescanning** shows changes made on disk after the scan, e.g. after cleaning up outside
+the app, without restarting it and without reading everything again: `r` reads again the
+selected folder (or the current one when a file is selected), `R` the current folder, so
+`R` in the top folder rescans everything. The folder empties and fills again as it is
+read, like during the first scan, with `rescanning, sizes so far` in the list's title and
+the progress in the footer; the folders above it and the extensions follow. Once it is
+over, the folder, every folder above it and the extension statistics hold exactly what a
+fresh scan would find for that part of the disk, and the footer says how long it took and
+how the folder's size changed. The rest of the tree is not read again.
+
+You stay where you were: if you were in the rescanned folder, or below it, you are taken
+back to the same path as its entries arrive, with the same entry selected, and marks
+below it come back on the same paths. What no longer exists is dropped: a mark on a
+deleted file goes, and if the folder you were in was deleted you end up in the closest
+folder that is still there. If the folder you rescan is itself gone (or is no longer a
+folder), the closest folder above it that still exists is rescanned instead, and the
+footer says so; a folder that cannot be read ends up empty, counted among the errors, as
+in a full scan. Moving to the trash waits for the rescan to finish, and only one rescan
+runs at a time, after the first scan is over. You can browse, mark and switch the size
+mode meanwhile.
 
 **Confirmations** have two buttons, the action and Cancel, with the action highlighted:
 the key that asked (`d`, `p`, `c`) followed by `Enter` does it. `←` `→` or `Tab` move the
@@ -237,13 +263,15 @@ src/
 │   ├── mod.rs           app state, tabs, event loop
 │   ├── scanning.rs      disk scan in the background, its listings added to the tree
 │   ├── disk.rs          disk tab: navigation, size modes, move to trash, growing while scanning
+│   ├── disk/rescan.rs   reading a folder again, and finding the user's place in it
 │   ├── docker.rs        Docker tab: views, background loading, removals
 │   ├── cleanup.rs       the cleanup dialog and its background job
 │   ├── dialog.rs        confirmation buttons: focus, keys, clicks
 │   ├── list.rs          selection, marks and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → one listing per directory, sent as read
-├── tree.rs              arena tree (Vec<Node> + NodeId), growing, sorting, paths
+├── tree.rs              arena tree (Vec<Node> + NodeId), growing, sorting, paths, clearing
+├── links.rs             names of files with several hard links, which one carries the size
 ├── extensions.rs        per-extension stats and colour assignment
 ├── treemap.rs           squarified treemap layout, pure geometry
 ├── docker.rs            runs the docker CLI, reads everything, parses its formats
@@ -277,8 +305,33 @@ src/
   scanning, rather than from a separate recursive tree at the end, also lowers peak
   memory: about 250 MB instead of 430 MB for 2 million files.
 - **Sizes**: *disk usage* (`st_blocks × 512`, like `du`) or *apparent size* (`st_size`).
-  Files with several hard links are counted once. Symlinks are never followed.
-  Other filesystems (mount points) are skipped unless `--cross-mounts` is given.
+  Files with several hard links are counted once, at the first name the scan reaches;
+  the other names show 0. Symlinks are never followed. Other filesystems (mount points)
+  are skipped unless `--cross-mounts` is given.
+- **Rescanning** a folder keeps its node, so the `NodeId` of the folder and of everything
+  above it stays valid. Its entries are detached (as after a move to the trash: they stay
+  in the arena, no longer reachable from the root), their sizes come off the folder and
+  every folder above, and their files come off the extension statistics; the folder's own
+  size is read again. A scan of the folder then runs with the same machinery as the first
+  one: its listings are added below the folder's node, a few times per second, and only
+  grown folders are re-sorted. As the old nodes are gone, the current folder, the
+  selection and the marks inside the folder are saved as paths relative to it and looked
+  up among the new entries as they arrive; whatever is not found when the scan ends is
+  dropped, and the current folder stays at the deepest part of its path that exists.
+  The replaced nodes are not freed until the app exits (compacting the arena would
+  change every `NodeId`), so rescanning a huge folder many times grows memory.
+- **Hard links across rescans**: the scan reports every name of a file with several links
+  (its device and inode), and the tree keeps, for each such file, its names and the one
+  that carries its size. A rescan starts with the files counted outside the folder marked
+  as already seen, so their names inside it get size 0 rather than counting them twice.
+  When a name that carried the size leaves the tree (rescan or trash) and no new name in
+  the folder takes it, the size goes to one of its names still in the tree, with the
+  folders above and the extension statistics, so a file still linked elsewhere is not
+  dropped. Totals are exact; which name shows the size may differ from a fresh scan, which
+  picks whichever it reaches first anyway. One limit: only files that had several links
+  when they were read are known. A file that had a single name at the scan, and got a
+  second one inside the rescanned folder afterwards, is counted at both names until the
+  folder holding the first name, or a folder above both, is rescanned too.
 - **Treemap**: the squarified algorithm lays out rectangles; each terminal cell shows two
   vertical pixels with `▀`, files get a cushion-like shading so neighbours stay distinct.
   The painted map is cached and rebuilt only when folder, size mode or window size change,
@@ -288,7 +341,8 @@ src/
   Marked entries are moved one after the other, with a progress count. The move runs on
   a background thread because across filesystems it becomes a copy. Afterwards each
   entry moved is removed from the tree and its size is subtracted from every parent
-  folder and from the extension statistics, without rescanning. Disk space is actually freed only when the trash is emptied.
+  folder and from the extension statistics, without rescanning; a hard-linked file still
+  linked elsewhere in the tree is counted there from then on. Disk space is actually freed only when the trash is emptied.
 - **Mouse**: each render records where it drew the list rows, the treemap, the folders of
   the path and the tabs; clicks are matched against those areas. In the treemap, the
   cached layout tells which entry covers the clicked cell.
@@ -330,7 +384,7 @@ cargo clippy --all-targets
 - [x] Mark several entries and act on them at once; confirmation buttons answered with Enter
 - [ ] Other actions on the selection: open in file manager, copy path
 - [x] Show the tree progressively while scanning
-- [ ] Rescan the selected folder
+- [x] Rescan the selected folder
 - [ ] Highlight in the treemap all files of the selected extension
 - [x] Mouse support: click, double click, wheel, path and tabs
 - [ ] Group versioned names (`libfoo.so.1.2`) under their real extension

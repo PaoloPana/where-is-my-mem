@@ -100,8 +100,9 @@ impl App {
 
     /// Whether background work is running that the screen should follow.
     fn is_busy(&self) -> bool {
-        let disk_busy =
-            self.disk.is_scanning() || matches!(self.disk.overlay, Some(Overlay::Trashing(_)));
+        let disk_busy = self.disk.is_scanning()
+            || self.disk.is_rescanning()
+            || matches!(self.disk.overlay, Some(Overlay::Trashing(_)));
         disk_busy || self.docker.as_ref().is_some_and(DockerTab::is_busy)
     }
 

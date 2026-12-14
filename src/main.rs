@@ -4,6 +4,7 @@ mod app;
 mod docker;
 mod extensions;
 mod format;
+mod links;
 mod scan;
 mod tree;
 mod treemap;

@@ -55,6 +55,28 @@ impl DirToken {
     }
 }
 
+/// Identifies a file that has several hard links: its device and inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LinkKey {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// A name of a file that has several hard links, among the entries of a
+/// [`Listing`]. The file's size is counted at one of its names only; the
+/// others are listed with size 0.
+#[derive(Debug, Clone)]
+pub struct HardLink {
+    /// Position of the name among the listing's entries.
+    pub index: usize,
+    pub key: LinkKey,
+    /// The file's sizes, whether or not they are counted at this name.
+    pub apparent: u64,
+    pub disk: u64,
+    /// Whether this is the name the file's size is counted at.
+    pub counted: bool,
+}
+
 /// The entries of one directory. A directory's listing is always sent
 /// before the listings of its subdirectories.
 #[derive(Debug)]
@@ -65,6 +87,8 @@ pub struct Listing {
     /// Token of the first subdirectory among `entries`; the next ones
     /// follow in order.
     pub first_subdir: DirToken,
+    /// The entries that are names of files with several hard links.
+    pub links: Vec<HardLink>,
 }
 
 impl Listing {
@@ -103,6 +127,9 @@ pub struct Scanner {
     root: PathBuf,
     meta: Metadata,
     opts: ScanOptions,
+    /// Multiply-linked files already counted, at first those counted
+    /// outside the root (see [`Scanner::with_counted_links`]).
+    counted_links: Mutex<HashSet<LinkKey>>,
 }
 
 struct Ctx<'a> {
@@ -112,8 +139,7 @@ struct Ctx<'a> {
     root_dev: u64,
     /// Next [`DirToken`] to hand out.
     next_token: AtomicUsize,
-    /// `(device, inode)` of multiply-linked files already counted.
-    seen_hardlinks: Mutex<HashSet<(u64, u64)>>,
+    counted_links: &'a Mutex<HashSet<LinkKey>>,
 }
 
 impl Scanner {
@@ -123,7 +149,20 @@ impl Scanner {
             root: root.to_path_buf(),
             meta: fs::symlink_metadata(root)?,
             opts,
+            counted_links: Mutex::default(),
         })
+    }
+
+    /// Treats the multiply-linked files in `keys` as already counted, e.g.
+    /// at a name outside the root when a folder is scanned again: their
+    /// names below the root then get size 0.
+    pub fn with_counted_links(mut self, keys: HashSet<LinkKey>) -> Self {
+        self.counted_links = Mutex::new(keys);
+        self
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.meta.is_dir()
     }
 
     /// The root itself, named by its full path. When it is a directory, its
@@ -151,7 +190,7 @@ impl Scanner {
             emit,
             root_dev: device_id(&self.meta),
             next_token: AtomicUsize::new(DirToken::ROOT.0 + 1),
-            seen_hardlinks: Mutex::new(HashSet::new()),
+            counted_links: &self.counted_links,
         };
         if self.meta.is_dir() {
             scan_dir(self.root.clone(), DirToken::ROOT, &ctx);
@@ -173,6 +212,7 @@ fn scan_dir(path: PathBuf, token: DirToken, ctx: &Ctx) {
 
     let mut listed = Vec::new();
     let mut subdirs = Vec::new();
+    let mut links = Vec::new();
     for entry in entries {
         let Ok(entry) = entry else {
             ctx.progress.add_error();
@@ -190,7 +230,20 @@ fn scan_dir(path: PathBuf, token: DirToken, ctx: &Ctx) {
             subdirs.push(entry.path());
             sizes(&meta)
         } else {
-            count_file(&meta, ctx)
+            let (apparent, disk) = sizes(&meta);
+            match count_file(&meta, ctx) {
+                Some((key, counted)) => {
+                    links.push(HardLink {
+                        index: listed.len(),
+                        key,
+                        apparent,
+                        disk,
+                        counted,
+                    });
+                    if counted { (apparent, disk) } else { (0, 0) }
+                }
+                None => (apparent, disk),
+            }
         };
         listed.push(Entry {
             name: entry.file_name(),
@@ -208,6 +261,7 @@ fn scan_dir(path: PathBuf, token: DirToken, ctx: &Ctx) {
         dir: token,
         entries: listed,
         first_subdir: DirToken(first_subdir),
+        links,
     });
     subdirs
         .into_par_iter()
@@ -215,19 +269,18 @@ fn scan_dir(path: PathBuf, token: DirToken, ctx: &Ctx) {
         .for_each(|(i, path)| scan_dir(path, DirToken(first_subdir + i), ctx));
 }
 
-/// Counts a non-directory entry and returns its sizes. A file with several
-/// hard links is counted once: its other names get size 0.
-fn count_file(meta: &Metadata, ctx: &Ctx) -> (u64, u64) {
+/// Counts a non-directory entry. For a file with several hard links,
+/// returns its key and whether its size is counted at this name: only at
+/// the first one found, the others get size 0.
+fn count_file(meta: &Metadata, ctx: &Ctx) -> Option<(LinkKey, bool)> {
     ctx.progress.files.fetch_add(1, Ordering::Relaxed);
-    let first_link = match hardlink_key(meta) {
-        Some(key) => ctx
-            .seen_hardlinks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(key),
-        None => true,
-    };
-    if first_link { sizes(meta) } else { (0, 0) }
+    let key = hardlink_key(meta)?;
+    let first = ctx
+        .counted_links
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key);
+    Some((key, first))
 }
 
 fn kind_of(meta: &Metadata) -> EntryKind {
@@ -263,13 +316,16 @@ fn device_id(_meta: &Metadata) -> u64 {
 }
 
 #[cfg(unix)]
-fn hardlink_key(meta: &Metadata) -> Option<(u64, u64)> {
+fn hardlink_key(meta: &Metadata) -> Option<LinkKey> {
     use std::os::unix::fs::MetadataExt;
-    (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
+    (meta.nlink() > 1).then(|| LinkKey {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
 }
 
 #[cfg(not(unix))]
-fn hardlink_key(_meta: &Metadata) -> Option<(u64, u64)> {
+fn hardlink_key(_meta: &Metadata) -> Option<LinkKey> {
     None
 }
 
@@ -370,6 +426,35 @@ mod tests {
         assert_eq!(file_bytes, 4096);
         assert_eq!(sent[0].entries.len(), 2);
         assert_eq!(progress.files.load(Ordering::Relaxed), 2);
+
+        // Both names are reported, with the file's sizes, one as counted.
+        let links = &sent[0].links;
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].key, links[1].key);
+        assert!(links.iter().all(|l| l.apparent == 4096));
+        assert_eq!(links.iter().filter(|l| l.counted).count(), 1);
+        let counted = links.iter().find(|l| l.counted).unwrap();
+        assert_eq!(sent[0].entries[counted.index].apparent, 4096);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_counted_elsewhere_are_not_counted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir.path().join("orig"), 4096);
+        fs::hard_link(dir.path().join("orig"), dir.path().join("link")).unwrap();
+        let key = hardlink_key(&fs::symlink_metadata(dir.path().join("orig")).unwrap()).unwrap();
+
+        let scanner = Scanner::new(dir.path(), ScanOptions::default())
+            .unwrap()
+            .with_counted_links(HashSet::from([key]));
+        let sent = Mutex::new(Vec::new());
+        scanner.run(&Progress::default(), &|listing| {
+            sent.lock().unwrap().push(listing)
+        });
+        let sent = sent.into_inner().unwrap();
+        assert!(sent[0].entries.iter().all(|e| e.apparent == 0));
+        assert!(sent[0].links.iter().all(|l| !l.counted));
     }
 
     #[cfg(unix)]

@@ -11,8 +11,8 @@
 //! └ footer: key bindings or status, scan summary ────────────────┘
 //! ```
 //!
-//! While the scan runs, the list's title says sizes are partial and the
-//! footer shows the scan's progress instead of its summary. Dialogs (such
+//! While the scan or a rescan runs, the list's title says sizes are partial
+//! and the footer shows its progress instead of the scan's summary. Dialogs (such
 //! as the move-to-trash confirmation) are drawn on top.
 
 mod docker_view;
@@ -179,6 +179,8 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     }
     if browser.is_scanning() {
         title.push(Span::raw("· scanning, sizes so far ").yellow());
+    } else if browser.is_rescanning() {
+        title.push(Span::raw("· rescanning, sizes so far ").yellow());
     }
     let block = Block::bordered().title(Line::from(title)).title_bottom(
         Line::from(format!(" {}/{} ", (browser.selected + 1).min(count), count)).right_aligned(),
@@ -258,7 +260,12 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
         state.select(Some(browser.selected - browser.list_offset));
     }
     frame.render_stateful_widget(table, area, &mut state);
-    if count == 0 && browser.is_scanning() {
+    let filling = browser.is_scanning()
+        || browser
+            .rescan
+            .as_ref()
+            .is_some_and(|rescan| browser.tree.is_within(browser.current, rescan.folder));
+    if count == 0 && filling {
         frame.render_widget(
             Line::from("Nothing found here yet: still scanning").dim(),
             row_area,
@@ -329,37 +336,40 @@ fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: bool) {
-    let left_line = match &browser.status {
-        Some(status) => status_line(status),
-        None => {
-            let mut keys = vec![
-                ("↑↓", "move"),
-                ("⏎/→", "open"),
-                ("⌫/←", "up"),
-                ("a", "size mode"),
-                ("space", "mark"),
-            ];
-            // Moving to the trash waits for the scan to finish.
-            if !browser.is_scanning() {
-                keys.push(("d", "trash"));
-            }
-            if has_tabs {
-                keys.push(("⇥", "docker"));
-            }
-            keys.push(("q", "quit"));
-            key_hints(&keys)
-        }
-    };
-    // A status message gets the whole row; otherwise show the scan summary.
-    if browser.status.is_some() {
-        frame.render_widget(left_line, area);
+    // A status message gets the whole row; otherwise the keys and the scan summary.
+    if let Some(status) = &browser.status {
+        frame.render_widget(status_line(status), area);
         return;
     }
-    let summary = match &browser.scan {
-        ScanState::Running(job) => scan_progress(job),
-        ScanState::Done { time, errors } => Line::from(format!(
+    let mut keys = vec![
+        ("↑↓", "move"),
+        ("←→", "up/open"),
+        ("a", "size mode"),
+        ("space", "mark"),
+    ];
+    // Moving to the trash and rescanning wait for the scan to finish.
+    if !browser.is_scanning() && !browser.is_rescanning() {
+        keys.push(("d", "trash"));
+        keys.push(("r/R", "rescan"));
+    }
+    if has_tabs {
+        keys.push(("⇥", "docker"));
+    }
+    keys.push(("q", "quit"));
+
+    let summary = match (&browser.scan, &browser.rescan) {
+        (ScanState::Running(job), _) => scan_progress(job, "Scanning"),
+        (_, Some(rescan)) => scan_progress(&rescan.job, &format!("Rescanning {}", rescan.name)),
+        (
+            ScanState::Done {
+                time,
+                errors,
+                entries,
+            },
+            None,
+        ) => Line::from(format!(
             "{} entries scanned in {:.1}s · {} errors ",
-            human_count(browser.tree.len() as u64),
+            human_count(*entries),
             time.as_secs_f64(),
             human_count(*errors),
         ))
@@ -370,17 +380,17 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
         Constraint::Length(summary.width() as u16),
     ])
     .areas(area);
-    frame.render_widget(left_line, left);
+    frame.render_widget(fitting_key_hints(&keys, left.width), left);
     frame.render_widget(Paragraph::new(summary).alignment(Alignment::Right), right);
 }
 
-/// What the scan found so far, for the footer while it runs.
-fn scan_progress(job: &ScanJob) -> Line<'static> {
+/// What a scan found so far, for the footer while it runs.
+fn scan_progress(job: &ScanJob, what: &str) -> Line<'static> {
     let elapsed = job.started.elapsed();
     let progress = &job.progress;
     let entries = progress.files.load(Ordering::Relaxed) + progress.dirs.load(Ordering::Relaxed);
     Line::from(format!(
-        "{} Scanning: {} entries · {:.1}s · {} errors ",
+        "{} {what}: {} entries · {:.1}s · {} errors ",
         spinner(elapsed),
         human_count(entries),
         elapsed.as_secs_f64(),
@@ -590,6 +600,16 @@ fn key_hints(keys: &[(&str, &str)]) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The hints of the first `keys` that fit whole in `width` columns: on a
+/// narrow screen the last ones are left out rather than cut.
+fn fitting_key_hints(keys: &[(&str, &str)], width: u16) -> Line<'static> {
+    (0..=keys.len())
+        .rev()
+        .map(|n| key_hints(&keys[..n]))
+        .find(|line| line.width() <= usize::from(width))
+        .unwrap_or_default()
+}
+
 /// The rows of a table drawn in `inner`, below its one-line column headers.
 fn rows_below_header(inner: Rect) -> Rect {
     Rect {
@@ -665,8 +685,8 @@ fn bar(fraction: f64, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, bar, button_line, centered, layout_hitboxes, rows_below_header, scroll_into_view,
-        truncate_left,
+        Answer, bar, button_line, centered, fitting_key_hints, layout_hitboxes, rows_below_header,
+        scroll_into_view, truncate_left,
     };
     use ratatui::layout::Rect;
 
@@ -726,6 +746,15 @@ mod tests {
         assert_ne!(line.spans[0].style, line.spans[2].style);
         let (line, _) = button_line(Answer::Cancel, "Remove");
         assert_eq!(line.spans[0].style, ratatui::style::Style::default());
+    }
+
+    #[test]
+    fn key_hints_that_do_not_fit_are_left_out_whole() {
+        let keys = [("a", "size mode"), ("r/R", "rescan"), ("q", "quit")];
+        let width = |n: u16| fitting_key_hints(&keys, n).width();
+        assert_eq!(width(100), 15 + 14 + 10);
+        assert_eq!(width(38), 15 + 14);
+        assert_eq!(width(14), 0);
     }
 
     #[test]

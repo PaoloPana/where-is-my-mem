@@ -86,6 +86,18 @@ impl ExtensionTable {
         }
     }
 
+    /// Adds `apparent` and `disk` bytes to the extension of the file
+    /// `name`, already counted among its files: e.g. a hard-linked name
+    /// that now carries the file's size.
+    pub fn add_size(&mut self, name: &OsStr, apparent: u64, disk: u64) {
+        self.merge(vec![ExtStat {
+            ext: extension_of(name),
+            files: 0,
+            apparent,
+            disk,
+        }]);
+    }
+
     /// Subtracts the files below `id` from the statistics, e.g. before the
     /// subtree is detached from the tree. Extensions left without files
     /// disappear; the rest is re-sorted, so colours may shift.
