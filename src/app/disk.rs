@@ -28,6 +28,7 @@ use super::scanning::{Received, ScanJob, ScanState};
 use crate::extensions::ExtensionTable;
 use crate::format::human_size;
 use crate::scan::ScanOptions;
+use crate::settings::DeleteMethod;
 use crate::tree::{NodeId, SizeMode, Tree};
 use crate::ui::treemap_view::TreemapCache;
 
@@ -36,6 +37,8 @@ pub struct Browser {
     pub tree: Tree,
     pub extensions: ExtensionTable,
     pub mode: SizeMode,
+    /// What `d` does: move to the trash or delete for good.
+    pub delete: DeleteMethod,
     /// Directory whose contents are listed and drawn.
     pub current: NodeId,
     /// Index of the selected entry among `current`'s children.
@@ -108,6 +111,8 @@ pub struct TrashItem {
 /// becomes a copy, so it runs off the UI thread.
 pub struct TrashJob {
     pub items: Vec<TrashItem>,
+    /// Whether the entries go to the trash or are deleted for good.
+    pub method: DeleteMethod,
     pub started: Instant,
     done: Arc<AtomicUsize>,
     rx: Receiver<Vec<Result<(), String>>>,
@@ -142,6 +147,7 @@ impl Browser {
             tree,
             extensions: ExtensionTable::default(),
             mode,
+            delete: DeleteMethod::default(),
             selected: 0,
             selection_chosen: false,
             list_offset: 0,
@@ -458,7 +464,7 @@ impl Browser {
     /// Sorts everything by the other size. While the scan runs this is as
     /// correct as afterwards: the tree keeps both sizes of every entry, and
     /// what arrives next is sorted by the new mode.
-    fn toggle_mode(&mut self) {
+    pub(super) fn toggle_mode(&mut self) {
         let selected = self.selected_id();
         self.mode = self.mode.toggled();
         self.tree.sort(self.mode);
@@ -483,8 +489,12 @@ impl Browser {
             None
         };
         if let Some(running) = running {
+            let what = match self.delete {
+                DeleteMethod::Trash => "move entries to the trash",
+                DeleteMethod::Permanent => "delete entries",
+            };
             self.status = Some(Status::Error(format!(
-                "Wait for the {running} to finish to move entries to the trash: sizes are still partial"
+                "Wait for the {running} to finish to {what}: sizes are still partial"
             )));
             return;
         }
@@ -529,11 +539,17 @@ impl Browser {
         let done = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&done);
         let paths: Vec<PathBuf> = items.iter().map(|item| item.path.clone()).collect();
+        let method = self.delete;
         let spawned = thread::Builder::new().name("trash".into()).spawn(move || {
             let results = paths
                 .iter()
                 .map(|path| {
-                    let result = trash::delete(path).map_err(|e| describe_trash_error(&e));
+                    let result = match method {
+                        DeleteMethod::Trash => {
+                            trash::delete(path).map_err(|e| describe_trash_error(&e))
+                        }
+                        DeleteMethod::Permanent => delete_permanently(path),
+                    };
                     counter.fetch_add(1, Ordering::Relaxed);
                     result
                 })
@@ -544,12 +560,13 @@ impl Browser {
             Ok(_) => {
                 self.overlay = Some(Overlay::Trashing(TrashJob {
                     items,
+                    method,
                     started: Instant::now(),
                     done,
                     rx,
                 }));
             }
-            Err(e) => self.status = Some(Status::Error(format!("Cannot move to the trash: {e}"))),
+            Err(e) => self.status = Some(Status::Error(format!("Cannot start: {e}"))),
         }
     }
 
@@ -603,7 +620,7 @@ impl Browser {
         }
         // The next entry slides into the selected row; stay in range.
         self.select(self.selected);
-        self.status = Some(trash_summary(&moved, &failures, freed));
+        self.status = Some(trash_summary(&moved, &failures, freed, job.method));
     }
 
     /// After a marked folder was moved to the trash while browsing inside
@@ -633,18 +650,51 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-/// How a move to the trash went, for the footer.
-fn trash_summary(moved: &[&Path], failures: &[(&Path, String)], freed: u64) -> Status {
+/// Deletes a file, a link or a whole folder for good. Links are removed,
+/// never followed.
+fn delete_permanently(path: &Path) -> Result<(), String> {
+    let result = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    result.map_err(|e| {
+        if path.exists() && path.is_dir() {
+            // Part of the folder may be gone already; its sizes are stale.
+            format!("{e} (part of it may be deleted: rescan with r)")
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+/// How a move to the trash or a deletion went, for the footer.
+fn trash_summary(
+    moved: &[&Path],
+    failures: &[(&Path, String)],
+    freed: u64,
+    method: DeleteMethod,
+) -> Status {
     let size = human_size(freed);
+    let (done_verb, done_rest, fail_verb) = match method {
+        DeleteMethod::Trash => ("Moved", " to the trash", "move"),
+        DeleteMethod::Permanent => ("Deleted", "", "delete"),
+    };
     let done = match moved {
         [] => None,
-        [one] => Some(format!("Moved {} to the trash ({size})", file_name(one))),
-        many => Some(format!("Moved {} items to the trash ({size})", many.len())),
+        [one] => Some(format!(
+            "{done_verb} {}{done_rest} ({size})",
+            file_name(one)
+        )),
+        many => Some(format!(
+            "{done_verb} {} items{done_rest} ({size})",
+            many.len()
+        )),
     };
     match (done, failures) {
         (Some(done), []) => Status::Info(done),
         (None, [(path, e)]) => Status::Error(format!(
-            "Could not move {} to the trash: {e}",
+            "Could not {fail_verb} {}{done_rest}: {e}",
             file_name(path)
         )),
         (done, [(path, e), rest @ ..]) => {
@@ -656,7 +706,10 @@ fn trash_summary(moved: &[&Path], failures: &[(&Path, String)], freed: u64) -> S
             let prefix = done.map_or_else(String::new, |d| format!("{d}; "));
             Status::Error(format!("{prefix}{failed}: {}: {e}", file_name(path)))
         }
-        (None, []) => Status::Info("Nothing was moved".to_owned()),
+        (None, []) => Status::Info(match method {
+            DeleteMethod::Trash => "Nothing was moved".to_owned(),
+            DeleteMethod::Permanent => "Nothing was deleted".to_owned(),
+        }),
     }
 }
 
@@ -1033,24 +1086,94 @@ mod tests {
         let a = Path::new("/data/a.iso");
         let b = Path::new("/data/photos");
         assert_eq!(
-            text(trash_summary(&[a], &[], 2048)),
+            text(trash_summary(&[a], &[], 2048, DeleteMethod::Trash)),
             "info: Moved a.iso to the trash (2.0 KiB)"
         );
         assert_eq!(
-            text(trash_summary(&[a, b], &[], 2048)),
+            text(trash_summary(&[a, b], &[], 2048, DeleteMethod::Trash)),
             "info: Moved 2 items to the trash (2.0 KiB)"
         );
         assert_eq!(
-            text(trash_summary(&[], &[(a, "no such file".into())], 0)),
+            text(trash_summary(
+                &[],
+                &[(a, "no such file".into())],
+                0,
+                DeleteMethod::Trash
+            )),
             "error: Could not move a.iso to the trash: no such file"
         );
         assert_eq!(
-            text(trash_summary(&[a], &[(b, "denied".into())], 1024)),
+            text(trash_summary(
+                &[a],
+                &[(b, "denied".into())],
+                1024,
+                DeleteMethod::Trash
+            )),
             "error: Moved a.iso to the trash (1.0 KiB); 1 failed: photos: denied"
         );
         assert_eq!(
-            text(trash_summary(&[], &[(a, "x".into()), (b, "y".into())], 0)),
+            text(trash_summary(
+                &[],
+                &[(a, "x".into()), (b, "y".into())],
+                0,
+                DeleteMethod::Trash
+            )),
             "error: 2 failed, first: a.iso: x"
+        );
+    }
+
+    #[test]
+    fn deletion_summaries() {
+        let a = Path::new("/data/a.iso");
+        let b = Path::new("/data/photos");
+        let method = DeleteMethod::Permanent;
+        assert_eq!(
+            text(trash_summary(&[a, b], &[], 2048, method)),
+            "info: Deleted 2 items (2.0 KiB)"
+        );
+        assert_eq!(
+            text(trash_summary(&[], &[(a, "denied".into())], 0, method)),
+            "error: Could not delete a.iso: denied"
+        );
+        assert_eq!(
+            text(trash_summary(&[], &[], 0, method)),
+            "info: Nothing was deleted"
+        );
+    }
+
+    #[test]
+    fn permanent_deletion_removes_files_and_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), b"data").unwrap();
+        std::fs::create_dir_all(dir.path().join("folder/inner")).unwrap();
+        std::fs::write(dir.path().join("folder/inner/x"), b"x").unwrap();
+        std::fs::write(dir.path().join("keep"), b"keep").unwrap();
+        let mut browser =
+            Browser::start(dir.path(), ScanOptions::default(), SizeMode::Disk, Some(1)).unwrap();
+        while browser.is_scanning() {
+            browser.check_scan().unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        browser.delete = DeleteMethod::Permanent;
+        let root = browser.tree.root();
+        browser.marked.insert(child(&browser, root, "file"));
+        browser.marked.insert(child(&browser, root, "folder"));
+        browser.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        browser.handle_overlay_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        while browser.overlay.is_some() {
+            browser.check_trash();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!dir.path().join("file").exists());
+        assert!(!dir.path().join("folder").exists());
+        assert!(dir.path().join("keep").exists());
+        assert_eq!(browser.entries().len(), 1);
+        assert!(
+            matches!(&browser.status, Some(Status::Info(text)) if text.starts_with("Deleted 2 items")),
+            "{:?}",
+            browser.status.as_ref().map(|s| match s {
+                Status::Info(t) | Status::Error(t) => t.clone(),
+            })
         );
     }
 

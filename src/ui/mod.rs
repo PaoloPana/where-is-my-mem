@@ -16,6 +16,7 @@
 //! as the move-to-trash confirmation) are drawn on top.
 
 mod docker_view;
+mod settings_view;
 pub mod treemap_view;
 
 use std::path::MAIN_SEPARATOR;
@@ -33,6 +34,7 @@ use crate::app::{
 use crate::extensions::OTHER_COLOR;
 use crate::format::{human_count, human_size, percent};
 use crate::scan::EntryKind;
+use crate::settings::DeleteMethod;
 use crate::tree::NodeId;
 
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -56,6 +58,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     match (app.tab, &mut app.docker) {
         (Tab::Docker, Some(docker)) => docker_view::render(frame, header, body, docker),
         _ => render_browser(frame, header, body, &mut app.disk, has_tabs),
+    }
+    if let Some(dialog) = &mut app.settings_dialog {
+        settings_view::render(frame, dialog, app.settings_path.as_deref());
     }
 }
 
@@ -459,7 +464,13 @@ fn disk_keys(browser: &Browser, has_tabs: bool) -> Vec<(&'static str, &'static s
     ];
     // Moving to the trash and rescanning wait for the scan to finish.
     if !browser.is_scanning() && !browser.is_rescanning() {
-        keys.push(("d", "trash"));
+        keys.push((
+            "d",
+            match browser.delete {
+                DeleteMethod::Trash => "trash",
+                DeleteMethod::Permanent => "delete",
+            },
+        ));
         keys.push(("r/R", "rescan"));
     }
     keys.push(("e", "exts"));
@@ -469,6 +480,7 @@ fn disk_keys(browser: &Browser, has_tabs: bool) -> Vec<(&'static str, &'static s
     if has_tabs {
         keys.push(("⇥", "docker"));
     }
+    keys.push(("s", "settings"));
     keys.push(("q", "quit"));
     keys
 }
@@ -508,22 +520,39 @@ fn render_overlay(frame: &mut Frame, browser: &mut Browser) {
             };
             let current = job.items.get(done).or(job.items.last());
             let path = current.map_or_else(String::new, |item| item.path.display().to_string());
+            let doing = match job.method {
+                DeleteMethod::Trash => "Moving to the trash",
+                DeleteMethod::Permanent => "Deleting",
+            };
             let lines = vec![
                 Line::from(format!(
-                    "{} Moving to the trash…{progress}",
+                    "{} {doing}…{progress}",
                     spinner(job.started.elapsed())
                 ))
                 .bold(),
                 Line::default(),
                 Line::from(truncate_left(&path, text_width)),
             ];
-            render_dialog(frame, "Move to trash", lines);
+            render_dialog(frame, delete_title(job.method), lines);
             return;
         }
         None => return,
     };
+    let method = browser.delete;
     if let Some(Overlay::ConfirmTrash { question, .. }) = &mut browser.overlay {
-        render_question(frame, "Move to trash", lines, question, "Move to trash");
+        let confirm = match method {
+            DeleteMethod::Trash => "Move to trash",
+            DeleteMethod::Permanent => "Delete",
+        };
+        render_question(frame, delete_title(method), lines, question, confirm);
+    }
+}
+
+/// The title of the dialogs that move entries to the trash or delete them.
+fn delete_title(method: DeleteMethod) -> &'static str {
+    match method {
+        DeleteMethod::Trash => "Move to trash",
+        DeleteMethod::Permanent => "Delete permanently",
     }
 }
 
@@ -532,7 +561,19 @@ const DIALOG_PATHS: usize = 5;
 
 /// What the trash confirmation says about `items`.
 fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec<Line<'static>> {
-    let note = Line::from("Disk space is freed when the trash is emptied.").dim();
+    let permanent = browser.delete == DeleteMethod::Permanent;
+    let note = if permanent {
+        Line::from("This cannot be undone: nothing goes to the trash.")
+            .red()
+            .bold()
+    } else {
+        Line::from("Disk space is freed when the trash is emptied.").dim()
+    };
+    let (verb, rest) = if permanent {
+        ("Delete", " permanently")
+    } else {
+        ("Move", " to the trash")
+    };
     if let [item] = items {
         let node = browser.tree.node(item.id);
         let size = human_size(node.size(browser.mode));
@@ -545,7 +586,7 @@ fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec
             ("this file", size)
         };
         return vec![
-            Line::from(format!("Move {what} to the trash?")).bold(),
+            Line::from(format!("{verb} {what}{rest}?")).bold(),
             Line::default(),
             Line::from(truncate_left(&item.path.display().to_string(), text_width)),
             Line::from(details).dim(),
@@ -555,7 +596,7 @@ fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec
     }
 
     let mut lines = vec![
-        Line::from(format!("Move {} marked items to the trash?", items.len())).bold(),
+        Line::from(format!("{verb} {} marked items{rest}?", items.len())).bold(),
         Line::default(),
     ];
     for item in items.iter().take(DIALOG_PATHS) {
@@ -668,7 +709,7 @@ fn button_line(focus: Answer, confirm: &str) -> (Line<'static>, Vec<Option<Answe
         button(confirm, Answer::Confirm),
         Span::raw("  "),
         button("Cancel", Answer::Cancel),
-        Span::raw("   enter chooses · ←→ switch").dim(),
+        Span::raw("   enter chooses · ⇥ switch").dim(),
     ];
     let answers = vec![Some(Answer::Confirm), None, Some(Answer::Cancel), None];
     (Line::from(spans), answers)

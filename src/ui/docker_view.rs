@@ -354,6 +354,7 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
                 ("c", "clean up"),
                 ("r", "refresh"),
                 ("⇥", "disk"),
+                ("s", "settings"),
                 ("q", "quit"),
             ]);
             key_hints(&keys)
