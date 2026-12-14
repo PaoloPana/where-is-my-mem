@@ -11,6 +11,9 @@ use crate::ui::{key_hint, spinner};
 /// Width of the option labels, so the counts line up.
 const LABEL_WIDTH: usize = 32;
 
+/// Line of the dialog where the first option is drawn.
+pub(super) const FIRST_OPTION_LINE: usize = 2;
+
 /// The dialog's lines. `counts` gives, for each option in order, how many
 /// entries and bytes it would remove with the other options as ticked.
 pub(super) fn dialog_lines(
@@ -50,11 +53,9 @@ pub(super) fn dialog_lines(
         Line::default(),
         Line::from(vec![
             key_hint("↑↓"),
-            Span::raw(" move  "),
+            Span::raw(" option  "),
             key_hint("space"),
             Span::raw(" tick  "),
-            key_hint("y"),
-            Span::raw(" remove ticked  "),
             key_hint("esc"),
             Span::raw(" cancel"),
         ]),
@@ -87,8 +88,9 @@ fn notes(selection: Selection) -> Vec<Line<'static>> {
 pub(super) fn progress_lines(job: &CleanupJob) -> Vec<Line<'static>> {
     vec![
         Line::from(format!(
-            "{} Cleaning up… {} of {}",
+            "{} {}… {} of {}",
             spinner(job.started.elapsed()),
+            job.action,
             job.done(),
             job.total
         ))
@@ -112,7 +114,7 @@ mod tests {
                 volumes: true,
             },
             cursor: 1,
-            notice: None,
+            ..CleanupDialog::default()
         };
         let lines: Vec<String> = dialog_lines(&dialog, [(3, 31_600_000), (0, 0), (2, 18_000_000)])
             .iter()
@@ -140,7 +142,8 @@ mod tests {
                 .any(|l| l == "The volumes' data is deleted for good.")
         );
         assert!(!lines.iter().any(|l| l.contains("stopped containers frees")));
-        assert!(lines.last().unwrap().contains("remove ticked"));
+        assert!(lines.last().unwrap().contains("tick"));
+        assert!(lines[FIRST_OPTION_LINE].starts_with(" [x] 1"));
     }
 
     #[test]

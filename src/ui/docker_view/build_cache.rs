@@ -12,7 +12,6 @@ use super::{
 };
 use crate::app::DockerTab;
 use crate::docker::{CacheRecord, CacheStatus};
-use crate::ui::confirm_hint;
 
 const COLUMNS: [Column; 6] = [
     column("Step", Constraint::Fill(1)),
@@ -95,8 +94,6 @@ pub(super) fn confirm_lines(records: usize, size: u64) -> Vec<Line<'static>> {
         Line::from("Records in use or shared with images stay.").dim(),
         Line::default(),
         Line::from("Builds that need them again will be slower until the cache is rebuilt.").dim(),
-        Line::default(),
-        confirm_hint("prune"),
     ]
 }
 
@@ -171,7 +168,7 @@ mod tests {
         let lines: Vec<String> = confirm_lines(3, 11_000_063).iter().map(text).collect();
         assert_eq!(lines[0], "Prune the build cache?");
         assert_eq!(lines[2], "Removes 3 reclaimable records, about 11.0 MB.");
-        assert!(lines.last().unwrap().contains("prune"));
+        assert!(lines.last().unwrap().contains("slower"));
         let one: Vec<String> = confirm_lines(1, 63).iter().map(text).collect();
         assert_eq!(one[2], "Removes 1 reclaimable record, about 63 B.");
     }

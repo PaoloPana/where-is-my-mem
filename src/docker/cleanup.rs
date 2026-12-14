@@ -163,10 +163,17 @@ impl CleanupReport {
         .filter(|&(n, _)| n > 0)
         .map(|(n, noun)| format!("{n} {noun}{}", if n == 1 { "" } else { "s" }))
         .collect();
+        // Volumes alone are "deleted", as everywhere else, since their data goes.
+        let only_volumes = self.containers.is_empty() && self.images.is_empty();
+        let verb = if only_volumes && !self.volumes.is_empty() {
+            "Deleted"
+        } else {
+            "Removed"
+        };
         let removed = match parts.as_slice() {
             [] => "Removed nothing".to_owned(),
-            [only] => format!("Removed {only}"),
-            [rest @ .., last] => format!("Removed {} and {last}", rest.join(", ")),
+            [only] => format!("{verb} {only}"),
+            [rest @ .., last] => format!("{verb} {} and {last}", rest.join(", ")),
         };
         match self.failures.as_slice() {
             [] => removed,
@@ -330,6 +337,9 @@ mod tests {
     fn summaries() {
         let mut report = CleanupReport::default();
         assert_eq!(report.summary(), "Removed nothing");
+        report.volumes.extend(["v1".to_owned(), "v2".to_owned()]);
+        assert_eq!(report.summary(), "Deleted 2 volumes");
+        report.volumes.clear();
         report.containers.insert("a".into());
         assert_eq!(report.summary(), "Removed 1 container");
         report.images.extend(["x".to_owned(), "y".to_owned()]);

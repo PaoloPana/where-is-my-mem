@@ -29,10 +29,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Padding, Paragraph, Row, Table, TableState, Wrap};
 
 use super::{
-    centered, dialog_text_width, key_hints, layout_hitboxes, render_dialog, rows_below_header,
-    scroll_into_view, spinner, status_line, truncate_left,
+    centered, dialog_text_origin, dialog_text_width, key_hints, layout_hitboxes, render_dialog,
+    render_question, rows_below_header, scroll_into_view, spinner, status_line, truncate_left,
 };
-use crate::app::{DockerOverlay, DockerTab, DockerView, ListCursor, Removable};
+use crate::app::{DockerOverlay, DockerTab, DockerView, ListCursor, MarkedBatch, Removable};
 use crate::docker::{CleanupOption, Container, parse_rfc3339};
 use crate::format::{human_age, human_count, human_size_decimal};
 
@@ -135,9 +135,12 @@ fn render_list(
         len,
         empty,
     } = listing;
-    let block = block.title_bottom(
-        Line::from(format!(" {}/{} ", (cursor.selected + 1).min(len), len)).right_aligned(),
-    );
+    let position = format!("{}/{}", (cursor.selected + 1).min(len), len);
+    let corner = match cursor.marked.len() {
+        0 => format!(" {position} "),
+        n => format!(" {n} marked · {position} "),
+    };
+    let block = block.title_bottom(Line::from(corner).right_aligned());
     if len == 0 {
         cursor.rows = Rect::default();
         frame.render_widget(Paragraph::new(empty).block(block), area);
@@ -341,8 +344,10 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
         _ => {
             let mut keys = vec![("↑↓", "move"), ("←→", "view")];
             match tab.view {
-                DockerView::Images | DockerView::Containers => keys.push(("d", "remove")),
-                DockerView::Volumes => keys.push(("d", "delete")),
+                DockerView::Images | DockerView::Containers => {
+                    keys.extend([("space", "mark"), ("d", "remove")]);
+                }
+                DockerView::Volumes => keys.extend([("space", "mark"), ("d", "delete")]),
                 DockerView::BuildCache => keys.push(("p", "prune")),
             }
             keys.extend([
@@ -357,24 +362,33 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
     frame.render_widget(line, area);
 }
 
-/// Dialog title and the progress message, for each kind of removal.
-fn removal_words(target: &Removable) -> (&'static str, &'static str) {
+/// Dialog title, progress message and confirm button, for each kind of
+/// removal.
+fn removal_words(target: &Removable) -> (&'static str, &'static str, &'static str) {
     match target {
-        Removable::Image(_) => ("Remove image", "Removing the image…"),
-        Removable::Container(_) => ("Remove container", "Removing the container…"),
-        Removable::Volume(_) => ("Delete volume", "Deleting the volume…"),
-        Removable::BuildCache { .. } => ("Prune build cache", "Pruning the build cache…"),
+        Removable::Image(_) => ("Remove image", "Removing the image…", "Remove"),
+        Removable::Container(_) => ("Remove container", "Removing the container…", "Remove"),
+        Removable::Volume(_) => ("Delete volume", "Deleting the volume…", "Delete"),
+        Removable::BuildCache { .. } => ("Prune build cache", "Pruning the build cache…", "Prune"),
     }
 }
 
-fn render_overlay(frame: &mut Frame, tab: &DockerTab) {
-    let Some(overlay) = &tab.overlay else {
+fn render_overlay(frame: &mut Frame, tab: &mut DockerTab) {
+    let text_width = dialog_text_width(frame.area());
+    // Each cleanup option counts what it would remove with the others as ticked.
+    let cleanup_counts = match &tab.overlay {
+        Some(DockerOverlay::Cleanup(dialog)) => CleanupOption::ALL.map(|option| {
+            tab.cleanup_plan(dialog.selection.with(option, true))
+                .count_and_size(option)
+        }),
+        _ => [(0, 0); 3],
+    };
+    let Some(overlay) = &mut tab.overlay else {
         return;
     };
-    let text_width = dialog_text_width(frame.area());
-    let (title, lines) = match overlay {
-        DockerOverlay::ConfirmRemove(target) => {
-            let lines = match target {
+    match overlay {
+        DockerOverlay::ConfirmRemove { target, question } => {
+            let lines = match &*target {
                 Removable::Image(image) => images::confirm_lines(image, text_width),
                 Removable::Container(container) => containers::confirm_lines(container, text_width),
                 Removable::Volume(volume) => volumes::confirm_lines(volume, text_width),
@@ -382,28 +396,146 @@ fn render_overlay(frame: &mut Frame, tab: &DockerTab) {
                     build_cache::confirm_lines(*records, *size)
                 }
             };
-            (removal_words(target).0, lines)
+            let (title, _, confirm) = removal_words(target);
+            render_question(frame, title, lines, question, confirm);
+        }
+        DockerOverlay::ConfirmMarked { batch, question } => {
+            let (title, confirm) = match batch.view {
+                DockerView::Volumes => ("Delete volumes", "Delete"),
+                DockerView::Containers => ("Remove containers", "Remove"),
+                _ => ("Remove images", "Remove"),
+            };
+            render_question(
+                frame,
+                title,
+                marked_lines(batch, text_width),
+                question,
+                confirm,
+            );
         }
         DockerOverlay::Removing(job) => {
-            let (title, progress) = removal_words(&job.target);
+            let (title, progress, _) = removal_words(&job.target);
             let lines = vec![
                 Line::from(format!("{} {progress}", spinner(job.started.elapsed()))).bold(),
                 Line::default(),
                 Line::from(truncate_left(&job.target.label(), text_width)),
             ];
-            (title, lines)
+            render_dialog(frame, title, lines);
         }
         DockerOverlay::Cleanup(dialog) => {
-            // Each option counts what it would remove with the others as ticked.
-            let counts = CleanupOption::ALL.map(|option| {
-                tab.cleanup_plan(dialog.selection.with(option, true))
-                    .count_and_size(option)
-            });
-            ("Clean up Docker", cleanup::dialog_lines(dialog, counts))
+            let lines = cleanup::dialog_lines(dialog, cleanup_counts);
+            let area = render_question(
+                frame,
+                "Clean up Docker",
+                lines,
+                &mut dialog.question,
+                "Remove ticked",
+            );
+            // Record where each option's row is, for clicks.
+            let (x, y) = dialog_text_origin(area);
+            dialog.option_rows = (0..CleanupOption::ALL.len())
+                .map(|i| {
+                    let row = y + (cleanup::FIRST_OPTION_LINE + i) as u16;
+                    (Rect::new(x, row, area.width.saturating_sub(4), 1), i)
+                })
+                .collect();
         }
-        DockerOverlay::CleaningUp(job) => ("Clean up Docker", cleanup::progress_lines(job)),
+        DockerOverlay::CleaningUp(job) => {
+            render_dialog(frame, job.title, cleanup::progress_lines(job));
+        }
+    }
+}
+
+/// Most entries listed when removing the marked ones.
+const DIALOG_ENTRIES: usize = 5;
+/// Most skipped entries listed, with their reasons.
+const DIALOG_SKIPPED: usize = 3;
+
+/// What the confirmation says about removing the marked entries of a view.
+fn marked_lines(batch: &MarkedBatch, text_width: usize) -> Vec<Line<'static>> {
+    let plan = &batch.plan;
+    let (labels, size, noun): (Vec<String>, u64, &str) = match batch.view {
+        DockerView::Containers => (
+            plan.containers.iter().map(|c| c.name.clone()).collect(),
+            plan.containers.iter().map(|c| c.size_rw).sum(),
+            "container",
+        ),
+        DockerView::Volumes => (
+            plan.volumes.iter().map(|v| v.label().to_owned()).collect(),
+            plan.volumes.iter().filter_map(|v| v.size).sum(),
+            "volume",
+        ),
+        _ => (
+            plan.images.iter().map(|i| i.label().to_owned()).collect(),
+            plan.images.iter().map(|i| i.size).sum(),
+            "image",
+        ),
     };
-    render_dialog(frame, title, lines);
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let n = labels.len();
+    let question = match batch.view {
+        DockerView::Volumes => format!("Delete {n} marked volume{} and their data?", plural(n)),
+        _ => format!("Remove {n} marked {noun}{}?", plural(n)),
+    };
+
+    let mut lines = vec![Line::from(question).bold(), Line::default()];
+    for label in labels.iter().take(DIALOG_ENTRIES) {
+        lines.push(Line::from(truncate_left(label, text_width)));
+    }
+    if n > DIALOG_ENTRIES {
+        lines.push(Line::from(format!("and {} more", n - DIALOG_ENTRIES)).dim());
+    }
+    lines.push(Line::from(format!("{} in all", size_text(Some(size)))).dim());
+
+    let skipped = batch.skipped.len();
+    if skipped > 0 {
+        lines.push(Line::default());
+        lines.push(
+            Line::from(format!(
+                "{skipped} marked {noun}{} left alone:",
+                plural(skipped)
+            ))
+            .yellow(),
+        );
+        for reason in batch.skipped.iter().take(DIALOG_SKIPPED) {
+            lines.push(Line::from(truncate_right(reason, text_width)).dim());
+        }
+        if skipped > DIALOG_SKIPPED {
+            lines.push(Line::from(format!("and {} more", skipped - DIALOG_SKIPPED)).dim());
+        }
+    }
+
+    lines.push(Line::default());
+    lines.push(match batch.view {
+        DockerView::Volumes => Line::from("The data is deleted for good: volumes have no trash.")
+            .red()
+            .bold(),
+        DockerView::Containers => {
+            Line::from("The files they added or changed go with them; their volumes stay.").dim()
+        }
+        _ => Line::from("Layers shared with other images stay on disk.").dim(),
+    });
+    lines
+}
+
+/// Shortens `text` to at most `max` characters by cutting its end.
+fn truncate_right(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+/// A list's first cell: with a check mark and in yellow when marked.
+fn mark(line: Line<'static>, marked: bool) -> Line<'static> {
+    if !marked {
+        return line;
+    }
+    let style = line.style.patch(Style::new().fg(Color::Yellow));
+    let mut spans = vec![Span::styled("✓ ", Style::new().fg(Color::Yellow).bold())];
+    spans.extend(line.spans);
+    Line::from(spans).style(style)
 }
 
 #[cfg(test)]

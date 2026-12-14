@@ -85,24 +85,32 @@ Options:
 | `↑` `↓` / `k` `j`      | Move the selection                                      |
 | `PgUp` `PgDn`          | Move by one page                                        |
 | `Home` `End` / `g` `G` | First / last entry                                      |
-| `q` `Esc` `Ctrl-C`     | Quit                                                    |
+| `Space`                | Mark or unmark the selected entry, then move down       |
+| `Esc`                  | Unmark everything; with nothing marked, quit            |
+| `q` `Ctrl-C`           | Quit                                                    |
 | **Disk tab**           |                                                         |
 | `Enter` `→` / `l`      | Open the selected folder                                |
 | `Backspace` `←` / `h`  | Go to the parent folder                                 |
 | `a`                    | Toggle disk usage / apparent size                       |
-| `d` / `Delete`         | Move the selection to the trash (asks for confirmation) |
+| `d` / `Delete`         | Move the marked entries, or the selected one, to the trash (asks for confirmation) |
 | **Docker tab**         |                                                         |
 | `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
-| `d` / `Delete`         | Remove the selected image or stopped container, or delete the selected unused volume (asks for confirmation) |
+| `d` / `Delete`         | Remove the marked images or stopped containers, or delete the marked unused volumes; with nothing marked, the selected one (asks for confirmation) |
 | `p`                    | In Build cache: prune the reclaimable records (asks for confirmation) |
 | `c`                    | Clean up: remove unused images, stopped containers and unattached volumes in bulk (choose in a dialog) |
 | `r`                    | Read everything from Docker again                       |
+| **In a confirmation**  |                                                         |
+| `Enter`                | Press the highlighted button (the action, at first)     |
+| `←` `→` / `Tab`        | Highlight the other button                              |
+| `y` / `n` `Esc` `q`    | Confirm / cancel at once                                |
 
 | Mouse                          | Action                                         |
 |--------------------------------|------------------------------------------------|
 | Click a tab                    | Switch to it                                   |
 | Click a view in the Docker tab | Show it (names in the table's title)           |
 | Click a row                    | Select it                                      |
+| `Ctrl` + click a row           | Mark or unmark it (also in the treemap)        |
+| Click a dialog's button        | Press it; in the cleanup dialog, a click on an option ticks it |
 | Wheel over a list or treemap   | Move the selection                             |
 | **Disk tab**                   |                                                |
 | Double click a folder          | Open it (in the list or in the treemap)        |
@@ -111,7 +119,22 @@ Options:
 | Click a folder in the path     | Go to that folder (path at the top of the screen) |
 
 While the app uses the mouse, most terminals still select text with `Shift` held down
-(`Option` in iTerm2). Start with `--no-mouse` to leave the mouse to the terminal entirely. Dialogs only answer to the keyboard, so a stray click never confirms one.
+(`Option` in iTerm2), and some reserve `Ctrl` + click: use `Space` there to mark. Start
+with `--no-mouse` to leave the mouse to the terminal entirely. While a dialog is open,
+clicks outside its buttons and options are ignored.
+
+**Marking** works in the Disk tab and in the Images, Containers and Volumes views:
+marked entries show a yellow `✓` (and a yellow border in the treemap), and the list's
+frame says how many there are. With entries marked, `d` acts on all of them with one
+confirmation, which lists them; without, it acts on the selected entry as before. In the
+Disk tab, marks stay while you move between folders, and an entry inside a marked folder
+goes with the folder. In the Docker tab, marked entries that cannot be removed (an image
+or volume still used by a container, a running container) are listed in the dialog as
+left alone, with the reason. What could not be removed stays marked.
+
+**Confirmations** have two buttons, the action and Cancel, with the action highlighted:
+the key that asked (`d`, `p`, `c`) followed by `Enter` does it. `←` `→` or `Tab` move the
+highlight, `y` confirms and `n` or `Esc` cancel at once; other keys do nothing.
 
 The treemap uses 24-bit colours; most modern terminals support them.
 
@@ -152,8 +175,8 @@ Sizes use decimal units (MB, GB) like the Docker CLI, so they can be compared wi
 output. Images and containers are measured exactly; volumes and build cache are only
 measured by `docker system df`, which rounds them to a few digits.
 
-**Removing** (`d`) asks for confirmation first; only `y` confirms, and dialogs ignore
-the mouse. What can go, and what the footer says instead when something cannot:
+**Removing** (`d`) asks for confirmation first, on the marked entries if there are any.
+What can go, and what the footer says instead when something cannot:
 
 | View       | Removable                        | Otherwise                                        |
 |------------|----------------------------------|--------------------------------------------------|
@@ -182,8 +205,8 @@ image is removed, its records become reclaimable and the next prune takes them.
 2. all stopped containers;
 3. all volumes no container uses.
 
-Nothing is ticked at first. Move with `↑` `↓`, tick with space or the option's number,
-run with `y`; `Esc`, `n` or `q` cancel. Each option shows how many entries it would
+Nothing is ticked at first. Move with `↑` `↓`, tick with space, the option's number or a
+click on it, run with `Enter` (or `y`, or a click on the button); `Esc`, `n` or `q` cancel. Each option shows how many entries it would
 remove and their size, updated as you tick: with the stopped containers ticked, the
 images and volumes that only those containers use count as freed too, as with
 `docker system prune`. When volumes are ticked the dialog warns that their data is
@@ -204,7 +227,8 @@ src/
 │   ├── disk.rs          disk tab: navigation, size modes, move to trash
 │   ├── docker.rs        Docker tab: views, background loading, removals
 │   ├── cleanup.rs       the cleanup dialog and its background job
-│   ├── list.rs          selection and scrolling of a list
+│   ├── dialog.rs        confirmation buttons: focus, keys, clicks
+│   ├── list.rs          selection, marks and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
 ├── scan.rs              parallel scanner (rayon) → recursive ScanNode tree
 ├── tree.rs              arena tree (Vec<Node> + NodeId), sorting, paths
@@ -236,10 +260,10 @@ src/
   The painted map is cached and rebuilt only when folder, size mode or window size change.
 - **Move to trash** uses the system trash (freedesktop trash on Linux, Recycle Bin on
   Windows, Trash on macOS) through the [`trash`](https://crates.io/crates/trash) crate.
-  Only `y` confirms; any other key cancels. The move runs on a background thread because
-  across filesystems it becomes a copy. Afterwards the entry is removed from the tree and
-  its size is subtracted from every parent folder and from the extension statistics,
-  without rescanning. Disk space is actually freed only when the trash is emptied.
+  Marked entries are moved one after the other, with a progress count. The move runs on
+  a background thread because across filesystems it becomes a copy. Afterwards each
+  entry moved is removed from the tree and its size is subtracted from every parent
+  folder and from the extension statistics, without rescanning. Disk space is actually freed only when the trash is emptied.
 - **Mouse**: each render records where it drew the list rows, the treemap, the folders of
   the path and the tabs; clicks are matched against those areas. In the treemap, the
   cached layout tells which entry covers the clicked cell.
@@ -278,6 +302,7 @@ cargo clippy --all-targets
 - [x] Docker tab: remove stopped containers and unused volumes
 - [x] Docker tab: prune the build cache
 - [x] Docker tab: bulk cleanup of unused images, stopped containers and unattached volumes
+- [x] Mark several entries and act on them at once; confirmation buttons answered with Enter
 - [ ] Other actions on the selection: open in file manager, copy path
 - [ ] Show the tree progressively while scanning
 - [ ] Rescan the selected folder
