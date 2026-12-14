@@ -12,61 +12,82 @@ The **Disk** tab scans a directory in parallel and shows, while the scan runs an
 When Docker is installed, the **Docker** tab lists images, containers, volumes and
 build cache by size, with what uses each one, to see at a glance what can be cleaned up.
 
-## Install
+![The Disk tab: folder list, extensions and treemap of a sample directory](docs/screenshots/disk.png)
 
-On Linux (x86_64, aarch64, armv7) and macOS (Intel, Apple silicon), install the latest
-release into `~/.local/bin` with:
+![The Docker tab: images by size, with the containers that use them](docs/screenshots/docker.png)
+
+## How to install
+
+### Linux and macOS
+
+Install the latest release into `~/.local/bin` with one command (Linux x86_64, aarch64
+and armv7; macOS Intel and Apple silicon):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh
 ```
 
-or, without curl:
+or, with wget:
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh
 ```
 
-The script ([`install.sh`](install.sh)) picks the archive for your system, checks its
-SHA-256 against the release, installs the binary and prints the installed version. It
-warns if the install directory is not on your `PATH`. Options go after `sh -s --`:
+The script ([`install.sh`](install.sh)) picks the archive for your system from the
+[releases](https://github.com/PaoloPana/where-is-my-mem/releases), checks its SHA-256,
+installs the binary and prints the installed version. It needs no account or token, and
+warns if the install directory is not on your `PATH`; if it is not, add it, e.g. in
+`~/.profile`:
 
 ```bash
-# A specific release, and a system-wide directory (sudo is used only for a directory you cannot write to)
-curl -fsSL https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh -s -- --version 0.1.0 --dir /usr/local/bin
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-| Option            | Environment variable | Meaning                                              |
-|-------------------|----------------------|------------------------------------------------------|
-| `--version <tag>` | `WIMM_VERSION`       | Install this release instead of the latest           |
-| `--dir <dir>`     | `WIMM_INSTALL_DIR`   | Install directory (default `~/.local/bin`)           |
-| `--force`         |                      | Reinstall even if the same version is installed      |
-| `--uninstall`     |                      | Remove the binary from the install directory         |
+Options go after `sh -s --`:
 
-**Update:** run the same command again. It replaces the binary when a newer release
-exists, and says so when you are already up to date (it compares with
-`where-is-my-mem --version`).
+| Option            | Environment variable | Meaning                                         |
+|-------------------|----------------------|-------------------------------------------------|
+| `--version <tag>` | `WIMM_VERSION`       | Install this release instead of the latest      |
+| `--dir <dir>`     | `WIMM_INSTALL_DIR`   | Install directory (default `~/.local/bin`)      |
+| `--force`         |                      | Reinstall even if the same version is installed |
+| `--uninstall`     |                      | Remove the binary from the install directory    |
 
-**Uninstall:** `... | sh -s -- --uninstall` (add `--dir` if you installed elsewhere), or
-delete the binary.
-
-**While the repository is private**, anonymous downloads return 404: the script needs a
-GitHub token that can read the repository, in `GITHUB_TOKEN` or `GH_TOKEN`, or the
-[GitHub CLI](https://cli.github.com/) logged in (`gh auth login`), which it asks for a
-token. The script itself has to be fetched with the token too, for example:
+**A specific version:**
 
 ```bash
-gh api repos/PaoloPana/where-is-my-mem/contents/install.sh -H 'Accept: application/vnd.github.raw' | sh
+curl -fsSL https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh -s -- --version 0.1.0
 ```
+
+**A custom install directory**, e.g. system-wide (the script uses `sudo` only when you
+choose a directory you cannot write to):
 
 ```bash
-export GITHUB_TOKEN=<token>
-curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H 'Accept: application/vnd.github.raw' \
-  https://api.github.com/repos/PaoloPana/where-is-my-mem/contents/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh -s -- --dir /usr/local/bin
 ```
 
-The token is sent only to `api.github.com`. On Windows, download the zip below and put
-`where-is-my-mem.exe` in a folder on your `PATH`.
+**Update:** run the install command again (with the same `--dir`, if you used one). It
+compares the installed `where-is-my-mem --version` with the latest release, replaces the
+binary when there is a newer one, and otherwise says it is up to date.
+
+**Uninstall:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PaoloPana/where-is-my-mem/main/install.sh | sh -s -- --uninstall
+```
+
+(add `--dir` if you installed elsewhere), or just delete the `where-is-my-mem` binary.
+
+### Windows
+
+Download `where-is-my-mem-<version>-x86_64-pc-windows-msvc.zip` from the
+[latest release](https://github.com/PaoloPana/where-is-my-mem/releases/latest), extract
+it and put `where-is-my-mem.exe` in a folder on your `PATH`. To update, replace the file
+with the one from a newer release.
+
+### From source
+
+See [Building](#building): `cargo install --path .` from a checkout installs it into
+`~/.cargo/bin`.
 
 ## Download
 
@@ -472,6 +493,13 @@ To try the workflow without announcing a release, publish a pre-release (for exa
 `v0.1.0-rc.1`): it triggers the workflow like a release. Alternatively, push a tag, create a
 draft release for it, and run **Actions → Release → Run workflow** with that tag; the
 binaries are attached to the draft. Running the workflow again replaces the files.
+
+[`install.sh`](install.sh) depends on these file names: it finds the latest release
+through `https://github.com/PaoloPana/where-is-my-mem/releases/latest` (pre-releases and
+drafts are skipped) and downloads `where-is-my-mem-<tag>-<target>.tar.gz` and its
+`.sha256` from `releases/download/<tag>/`. To try it against another copy of the release
+files laid out the same way, set `WIMM_DOWNLOAD_BASE` (default
+`https://github.com/PaoloPana/where-is-my-mem/releases`).
 
 Pull requests and pushes to `main` run `.github/workflows/ci.yml`: `cargo fmt --check`,
 `cargo clippy --all-targets -- -D warnings` and `cargo test` on Linux.
