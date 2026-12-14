@@ -342,7 +342,7 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
                 .bold()
         }
         _ => {
-            let mut keys = vec![("↑↓", "move"), ("←→", "view")];
+            let mut keys = vec![("F1", "help"), ("↑↓", "move"), ("←→", "view")];
             match tab.view {
                 DockerView::Images | DockerView::Containers => {
                     keys.extend([("space", "mark"), ("d", "remove")]);

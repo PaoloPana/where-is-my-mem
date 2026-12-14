@@ -4,6 +4,7 @@ mod cleanup;
 mod dialog;
 mod disk;
 mod docker;
+mod help;
 mod keys;
 mod list;
 mod mouse;
@@ -14,6 +15,7 @@ pub use cleanup::{CleanupDialog, CleanupJob};
 pub use dialog::{Answer, Question};
 pub use disk::{Browser, Overlay, TrashItem};
 pub use docker::{DockerOverlay, DockerTab, DockerView, MarkedBatch, Removable};
+pub use help::{HelpDialog, HelpSection};
 pub use list::ListCursor;
 pub use scanning::{ScanJob, ScanState};
 pub use settings::{SettingRow, SettingsDialog};
@@ -53,6 +55,8 @@ pub struct App {
     pub settings_path: Option<PathBuf>,
     /// The settings dialog, over either tab; it takes all the input.
     pub settings_dialog: Option<SettingsDialog>,
+    /// The help, over either tab; it takes all the input.
+    pub help: Option<HelpDialog>,
     should_quit: bool,
 }
 
@@ -89,6 +93,7 @@ impl App {
             settings,
             settings_path,
             settings_dialog: None,
+            help: None,
             should_quit: false,
         })
     }
@@ -150,7 +155,7 @@ impl App {
 
     /// Whether a dialog is shown, which then takes all the input.
     fn dialog_open(&self) -> bool {
-        if self.settings_dialog.is_some() {
+        if self.settings_dialog.is_some() || self.help.is_some() {
             return true;
         }
         match self.tab {
@@ -172,6 +177,12 @@ impl App {
             self.close_settings(outcome);
             return;
         }
+        if let Some(help) = &mut self.help {
+            if !help.handle_key(key) {
+                self.help = None;
+            }
+            return;
+        }
         if self.dialog_open() {
             match (self.tab, &mut self.docker) {
                 (Tab::Disk, _) => self.disk.handle_overlay_key(key),
@@ -182,6 +193,7 @@ impl App {
         }
         // Function keys are shortcuts for the tabs' own keys.
         let key = match keys::function_action(key) {
+            Some(FunctionAction::Help) => return self.open_help(),
             Some(FunctionAction::Settings) => return self.open_settings(),
             Some(FunctionAction::Quit) => {
                 self.should_quit = true;
@@ -203,12 +215,19 @@ impl App {
             KeyCode::Char('1') => self.switch_to(Tab::Disk),
             KeyCode::Char('2') => self.switch_to(Tab::Docker),
             KeyCode::Char('s') => self.open_settings(),
+            KeyCode::Char('?') => self.open_help(),
             _ => match (self.tab, &mut self.docker) {
                 (Tab::Disk, _) => self.disk.handle_key(key),
                 (Tab::Docker, Some(docker)) => docker.handle_key(key),
                 (Tab::Docker, None) => {}
             },
         }
+    }
+
+    /// Opens the help, with the active tab's keys first.
+    fn open_help(&mut self) {
+        self.set_status(None);
+        self.help = Some(HelpDialog::new(self.tab, self.docker.is_some()));
     }
 
     /// Opens the settings dialog with the settings in effect; the size
@@ -278,6 +297,12 @@ impl App {
             self.close_settings(outcome);
             return;
         }
+        if let Some(help) = &mut self.help {
+            if !help.handle_mouse(mouse) {
+                self.help = None;
+            }
+            return;
+        }
         if self.dialog_open() {
             match (self.tab, &mut self.docker) {
                 (Tab::Disk, _) => self.disk.handle_overlay_mouse(mouse),
@@ -330,6 +355,7 @@ mod tests {
             settings: Settings::default(),
             settings_path: Some(path.clone()),
             settings_dialog: None,
+            help: None,
             should_quit: false,
         };
 
@@ -370,6 +396,7 @@ mod tests {
             settings: Settings::default(),
             settings_path: None,
             settings_dialog: None,
+            help: None,
             should_quit: false,
         };
         press(&mut app, KeyCode::Insert);
@@ -384,6 +411,17 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::F(12));
         assert!(!app.should_quit);
+        press(&mut app, KeyCode::F(1));
+        assert!(app.help.is_some());
+        press(&mut app, KeyCode::Down);
+        assert!(app.help.is_some(), "the help scrolls");
+        press(&mut app, KeyCode::F(10));
+        assert!(app.help.is_none(), "any other key closes the help");
+        assert!(!app.should_quit);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.help.is_none());
+        assert!(!app.should_quit, "Esc only closes the help");
         press(&mut app, KeyCode::F(10));
         assert!(app.should_quit);
     }
@@ -400,6 +438,7 @@ mod tests {
             settings: Settings::default(),
             settings_path: None,
             settings_dialog: None,
+            help: None,
             should_quit: false,
         };
         let root = app.disk.tree.root();
