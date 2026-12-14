@@ -145,15 +145,77 @@ impl ExtensionTable {
             .map(|s| s.ext.as_str())
     }
 
+    /// Position of `ext` in the table, if any file has it.
+    pub fn rank_of(&self, ext: &str) -> Option<usize> {
+        self.rank.get(ext).copied()
+    }
+
     pub fn color_at(&self, rank: usize) -> Color {
         PALETTE.get(rank).copied().unwrap_or(OTHER_COLOR)
     }
 
     /// Treemap colour for a file with this name.
     pub fn color_for(&self, file_name: &OsStr) -> Color {
-        self.rank
-            .get(&extension_of(file_name))
-            .map_or(OTHER_COLOR, |&rank| self.color_at(rank))
+        self.color_of(&extension_of(file_name))
+    }
+
+    /// Treemap colour for files with extension `ext`.
+    pub fn color_of(&self, ext: &str) -> Color {
+        self.rank_of(ext)
+            .map_or(OTHER_COLOR, |rank| self.color_at(rank))
+    }
+}
+
+/// Files of one extension below a folder, and the space they take.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtTotal {
+    pub files: u64,
+    pub apparent: u64,
+    pub disk: u64,
+}
+
+impl ExtTotal {
+    pub fn size(&self, mode: SizeMode) -> u64 {
+        match mode {
+            SizeMode::Disk => self.disk,
+            SizeMode::Apparent => self.apparent,
+        }
+    }
+}
+
+/// The files with extension `ext` below `id`, counted as the table counts
+/// them. Walks the whole subtree, but without allocating per file.
+pub fn total_below(tree: &Tree, id: NodeId, ext: &str) -> ExtTotal {
+    let mut total = ExtTotal::default();
+    for node in tree.descendants(id).map(|id| tree.node(id)) {
+        if node.kind != EntryKind::Dir && has_extension(&node.name, ext) {
+            total.files += 1;
+            total.apparent += node.apparent;
+            total.disk += node.disk;
+        }
+    }
+    total
+}
+
+/// Whether [`extension_of`] `file_name` is `ext`, without allocating for
+/// the usual ASCII extensions.
+pub fn has_extension(file_name: &OsStr, ext: &str) -> bool {
+    let bytes = file_name.as_encoded_bytes();
+    // As for `Path::extension`: the part after the last dot, unless the
+    // only dot starts the name (`.bashrc`).
+    let own = match bytes.iter().rposition(|&b| b == b'.') {
+        Some(dot) if dot > 0 => &bytes[dot + 1..],
+        _ => &[][..],
+    };
+    if own.is_ascii() {
+        // `ext` comes lower-case from the table.
+        own.len() == ext.len()
+            && own
+                .iter()
+                .zip(ext.bytes())
+                .all(|(&c, e)| c.to_ascii_lowercase() == e)
+    } else {
+        extension_of(file_name) == ext
     }
 }
 
@@ -273,6 +335,75 @@ mod tests {
         assert_eq!(table.color_for(OsStr::new("x.mp4")), PALETTE[0]);
         assert_eq!(table.color_for(OsStr::new("unknown.zzz")), OTHER_COLOR);
         assert_eq!(table.colored().collect::<Vec<_>>(), ["mp4", "txt", ""]);
+    }
+
+    #[test]
+    fn extension_matching_agrees_with_parsing() {
+        let names = [
+            "photo.JPG",
+            "archive.tar.gz",
+            ".bashrc",
+            "Makefile",
+            "trailing.",
+            "...",
+            ".hidden.txt",
+            "Ünïcode.ÉTÉ",
+            "kelvin.\u{212a}b",
+            "a.b.c",
+        ];
+        let exts = ["jpg", "gz", "", "txt", "été", "kb", "c", "b.c", "JPG"];
+        for name in names {
+            for ext in exts {
+                assert_eq!(
+                    has_extension(OsStr::new(name), ext),
+                    extension_of(OsStr::new(name)) == ext,
+                    "{name} vs {ext}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn totals_below_a_folder_match_the_table() {
+        let tree = build(
+            dir(
+                "/x",
+                vec![
+                    dir(
+                        "photos",
+                        vec![file("a.jpg", 500, 512), file("b.JPG", 300, 512)],
+                    ),
+                    dir("jpg", vec![file("notes.txt", 10, 10)]),
+                    file("c.jpg", 50, 64),
+                    file("README", 20, 20),
+                ],
+            ),
+            SizeMode::Disk,
+        );
+        let table = table(&tree, SizeMode::Disk);
+        for stat in table.stats() {
+            let total = total_below(&tree, tree.root(), &stat.ext);
+            assert_eq!(
+                (total.files, total.apparent, total.disk),
+                (stat.files, stat.apparent, stat.disk),
+                "{}",
+                stat.label()
+            );
+        }
+        let photos = tree.children(tree.root())[0];
+        assert_eq!(&*tree.node(photos).name, OsStr::new("photos"));
+        assert_eq!(
+            total_below(&tree, photos, "jpg"),
+            ExtTotal {
+                files: 2,
+                apparent: 800,
+                disk: 1024
+            }
+        );
+        assert_eq!(total_below(&tree, photos, "txt"), ExtTotal::default());
+        assert_eq!(table.rank_of("jpg"), Some(0));
+        assert_eq!(table.rank_of("png"), None);
+        assert_eq!(table.color_of("jpg"), PALETTE[0]);
     }
 
     #[test]

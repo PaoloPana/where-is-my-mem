@@ -2,6 +2,7 @@
 //! to the trash, while the scan fills the tree and after, and reading
 //! folders again.
 
+mod highlight;
 mod rescan;
 
 pub use rescan::Rescan;
@@ -64,6 +65,16 @@ pub struct Browser {
     /// Entries marked to act on together, in any folder.
     pub marked: HashSet<NodeId>,
     clicks: ClickTracker<NodeId>,
+    /// Extension whose files the treemap highlights, dimming the others.
+    pub highlight: Option<String>,
+    /// Whether the navigation keys move in the extensions table, whose
+    /// highlighted row is its cursor, rather than in the folder list.
+    pub extensions_focused: bool,
+    /// First visible row of the extensions table; kept up to date by the renderer.
+    pub ext_offset: usize,
+    /// Number of visible rows in the extensions table, as of the last render.
+    pub ext_height: usize,
+    highlight_total: Option<highlight::CountedTotal>,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +82,8 @@ pub struct DiskHitboxes {
     /// The list rows, below the column headers.
     pub rows: Rect,
     pub treemap: Rect,
+    /// The rows of the extensions table, below its column headers.
+    pub extensions: Rect,
     /// Each folder of the path in the header.
     pub path: Vec<(Rect, NodeId)>,
 }
@@ -143,6 +156,11 @@ impl Browser {
             hitboxes: DiskHitboxes::default(),
             marked: HashSet::new(),
             clicks: ClickTracker::default(),
+            highlight: None,
+            extensions_focused: false,
+            ext_offset: 0,
+            ext_height: 1,
+            highlight_total: None,
         }
     }
 
@@ -198,7 +216,7 @@ impl Browser {
             .colored()
             .eq(colors.iter().map(String::as_str));
         if current_grew || recolored {
-            self.treemap = None;
+            self.forget_treemap();
         }
         if self.selection_chosen
             && let Some(id) = selected
@@ -214,6 +232,9 @@ impl Browser {
 
     pub(super) fn handle_key(&mut self, key: KeyEvent) {
         self.status = None;
+        if self.extensions_focused && self.handle_extensions_key(key.code) {
+            return;
+        }
         let page = self.list_height.max(1);
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.select(self.selected.saturating_sub(1)),
@@ -228,6 +249,8 @@ impl Browser {
             KeyCode::Char('d') | KeyCode::Delete => self.ask_trash(),
             KeyCode::Char('r') => self.rescan_selected(),
             KeyCode::Char('R') => self.start_rescan(self.current),
+            KeyCode::Char('e') => self.toggle_extensions_focus(),
+            KeyCode::Char('x') => self.highlight_selected_extension(),
             KeyCode::Char(' ') => {
                 if let Some(id) = self.selected_id() {
                     self.toggle_mark(id);
@@ -236,6 +259,27 @@ impl Browser {
             }
             _ => {}
         }
+    }
+
+    /// The keys of the extensions table while it has the focus: the
+    /// navigation keys move the highlight, Enter goes back to the folder
+    /// list. False for the other keys, which act as usual.
+    fn handle_extensions_key(&mut self, code: KeyCode) -> bool {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.move_highlight(|rank, _| rank.saturating_sub(1))
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.move_highlight(|rank, _| rank.saturating_add(1));
+            }
+            KeyCode::PageUp => self.move_highlight(|rank, page| rank.saturating_sub(page)),
+            KeyCode::PageDown => self.move_highlight(|rank, page| rank.saturating_add(page)),
+            KeyCode::Home | KeyCode::Char('g') => self.highlight_row(0),
+            KeyCode::End | KeyCode::Char('G') => self.highlight_row(usize::MAX),
+            KeyCode::Enter => self.extensions_focused = false,
+            _ => return false,
+        }
+        true
     }
 
     pub(super) fn handle_overlay_key(&mut self, key: KeyEvent) {
@@ -292,6 +336,8 @@ impl Browser {
         let pos = Position::new(mouse.column, mouse.row);
         let over_contents = self.hitboxes.rows.contains(pos) || self.hitboxes.treemap.contains(pos);
         match mouse.kind {
+            MouseEventKind::ScrollDown if self.scroll_extensions(pos, true) => {}
+            MouseEventKind::ScrollUp if self.scroll_extensions(pos, false) => {}
             MouseEventKind::ScrollDown if over_contents => {
                 self.select(self.selected.saturating_add(WHEEL_STEP));
             }
@@ -319,6 +365,9 @@ impl Browser {
             self.go_to_ancestor(folder);
             return;
         }
+        if self.click_extension(pos) {
+            return;
+        }
         let len = self.entries().len();
         let Some(index) = row_at(self.hitboxes.rows, self.list_offset, len, pos)
             .or_else(|| self.treemap_entry_at(pos))
@@ -327,6 +376,7 @@ impl Browser {
         };
         self.selected = index;
         self.selection_chosen = true;
+        self.extensions_focused = false;
         let id = self.entries()[index];
         if mark {
             self.toggle_mark(id);
@@ -532,11 +582,12 @@ impl Browser {
         self.extensions.sort(self.mode);
         let freed = total_before - self.tree.node(self.tree.root()).size(self.mode);
         if !moved.is_empty() {
-            self.treemap = None;
+            self.forget_treemap();
             // What went no longer needs a mark; what failed stays marked.
             let tree = &self.tree;
             self.marked.retain(|&id| tree.is_attached(id));
             self.leave_detached_folders();
+            self.drop_vanished_highlight();
         }
         // The next entry slides into the selected row; stay in range.
         self.select(self.selected);
@@ -769,6 +820,187 @@ mod tests {
         paint_treemap(&mut browser);
         grow(&mut browser, photos, vec![file_entry("d.jpg", 1)]);
         assert!(browser.treemap.is_none(), "the folder shown grew");
+    }
+
+    fn key(browser: &mut Browser, code: KeyCode) {
+        browser.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn click(browser: &mut Browser, column: u16, row: u16) {
+        browser.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn the_extensions_table_takes_the_keys_and_highlights_its_row() {
+        let mut browser = browser();
+        browser.extensions.merge(tally(&[file_entry("x.iso", 1)]));
+        browser.extensions.sort(SizeMode::Disk);
+        let labels: Vec<&str> = browser
+            .extensions
+            .stats()
+            .iter()
+            .map(|s| s.label())
+            .collect();
+        assert_eq!(labels, ["jpg", "(none)", "iso"]);
+        let selected = browser.selected;
+
+        key(&mut browser, KeyCode::Char('e'));
+        assert!(browser.extensions_focused);
+        assert_eq!(browser.highlight.as_deref(), Some("jpg"), "the first row");
+        key(&mut browser, KeyCode::Down);
+        assert_eq!(browser.highlight.as_deref(), Some(""));
+        key(&mut browser, KeyCode::End);
+        assert_eq!(browser.highlight.as_deref(), Some("iso"));
+        key(&mut browser, KeyCode::Down);
+        assert_eq!(browser.highlight.as_deref(), Some("iso"), "stays in range");
+        key(&mut browser, KeyCode::Char('k'));
+        assert_eq!(browser.highlight_rank(), Some(1));
+        assert_eq!(browser.selected, selected, "the folder list did not move");
+
+        key(&mut browser, KeyCode::Enter);
+        assert!(!browser.extensions_focused);
+        assert_eq!(browser.highlight.as_deref(), Some(""), "kept");
+        key(&mut browser, KeyCode::Down);
+        assert_eq!(
+            browser.selected,
+            selected + 1,
+            "the list has the keys again"
+        );
+
+        key(&mut browser, KeyCode::Char('e'));
+        assert_eq!(browser.highlight.as_deref(), Some(""), "entering keeps it");
+        assert!(browser.clear_highlight());
+        assert!(!browser.extensions_focused);
+        assert_eq!(browser.highlight, None);
+        assert!(!browser.clear_highlight(), "nothing left to clear");
+    }
+
+    #[test]
+    fn x_highlights_the_selected_files_extension() {
+        let mut browser = browser();
+        let root = browser.tree.root();
+        let photos = child(&browser, root, "photos");
+        key(&mut browser, KeyCode::Char('x'));
+        assert_eq!(browser.highlight, None, "a folder has no extension");
+        assert!(matches!(browser.status, Some(Status::Error(_))));
+
+        browser.current = photos;
+        browser.select(0);
+        key(&mut browser, KeyCode::Char('x'));
+        assert_eq!(browser.highlight.as_deref(), Some("jpg"));
+        assert!(!browser.extensions_focused, "the list keeps the keys");
+        key(&mut browser, KeyCode::Char('x'));
+        assert_eq!(browser.highlight, None, "pressed again, it stops");
+    }
+
+    #[test]
+    fn clicks_on_the_extensions_table() {
+        let mut browser = browser();
+        browser.hitboxes.extensions = Rect::new(50, 3, 30, 5);
+        browser.hitboxes.rows = Rect::new(0, 3, 40, 5);
+        click(&mut browser, 55, 4);
+        assert_eq!(browser.highlight.as_deref(), Some(""));
+        assert!(browser.extensions_focused);
+        click(&mut browser, 55, 3);
+        assert_eq!(browser.highlight.as_deref(), Some("jpg"));
+        click(&mut browser, 55, 7);
+        assert_eq!(browser.highlight.as_deref(), Some("jpg"), "below the rows");
+
+        click(&mut browser, 5, 4);
+        assert!(
+            !browser.extensions_focused,
+            "a click in the list takes the keys"
+        );
+        assert_eq!(browser.highlight.as_deref(), Some("jpg"));
+        assert_eq!(browser.selected, 1);
+
+        click(&mut browser, 55, 3);
+        assert_eq!(
+            browser.highlight, None,
+            "a click on the highlighted row clears it"
+        );
+    }
+
+    #[test]
+    fn the_highlight_follows_its_extension_as_the_table_is_re_ranked() {
+        let mut browser = browser();
+        let root = browser.tree.root();
+        let music = child(&browser, root, "music");
+        browser.highlight = Some("jpg".into());
+        browser.extensions_focused = true;
+        paint_treemap(&mut browser);
+        assert_eq!(browser.highlight_rank(), Some(0));
+
+        grow(&mut browser, music, vec![file_entry("film.mkv", 1_000_000)]);
+        assert_eq!(browser.highlight.as_deref(), Some("jpg"));
+        assert_eq!(browser.highlight_rank(), Some(1));
+        assert!(browser.treemap.is_none(), "colours changed");
+        key(&mut browser, KeyCode::Up);
+        assert_eq!(browser.highlight.as_deref(), Some("mkv"));
+
+        browser.toggle_mode();
+        assert_eq!(
+            browser.highlight.as_deref(),
+            Some("mkv"),
+            "kept across size modes"
+        );
+    }
+
+    #[test]
+    fn the_highlighted_total_covers_the_current_folder() {
+        let mut browser = browser();
+        let root = browser.tree.root();
+        let (photos, music) = (
+            child(&browser, root, "photos"),
+            child(&browser, root, "music"),
+        );
+        assert_eq!(browser.highlight_total(), None);
+        browser.highlight = Some("jpg".into());
+        let total = browser.highlight_total().unwrap();
+        assert_eq!((total.files, total.disk), (2, 12_000));
+
+        browser.current = music;
+        assert_eq!(browser.highlight_total().unwrap().files, 0);
+        grow(&mut browser, music, vec![file_entry("song.jpg", 20)]);
+        let total = browser.highlight_total().unwrap();
+        assert_eq!(
+            (total.files, total.disk),
+            (1, 20),
+            "counted again once it grew"
+        );
+
+        browser.current = photos;
+        assert_eq!(browser.highlight_total().unwrap().files, 2);
+        browser.highlight = Some(String::new());
+        assert_eq!(browser.highlight_total().unwrap().files, 0);
+        browser.current = root;
+        assert_eq!(browser.highlight_total().unwrap().disk, 10);
+    }
+
+    #[test]
+    fn a_highlight_whose_files_are_all_gone_is_dropped() {
+        let mut browser = browser();
+        let root = browser.tree.root();
+        let photos = child(&browser, root, "photos");
+        browser.highlight = Some("jpg".into());
+        browser.extensions_focused = true;
+        // What a move of `photos` to the trash does to the tree.
+        browser
+            .extensions
+            .remove_subtree(&browser.tree, photos, SizeMode::Disk);
+        browser.tree.detach(photos, SizeMode::Disk);
+        browser.drop_vanished_highlight();
+        assert_eq!(browser.highlight, None);
+        assert!(!browser.extensions_focused);
+
+        browser.highlight = Some(String::new());
+        browser.drop_vanished_highlight();
+        assert_eq!(browser.highlight.as_deref(), Some(""), "still has files");
     }
 
     #[test]

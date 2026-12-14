@@ -110,7 +110,7 @@ impl Browser {
         self.extensions
             .remove_subtree(&self.tree, folder, self.mode);
         let orphans = self.tree.clear(folder, own.apparent, own.disk);
-        self.treemap = None;
+        self.forget_treemap();
         self.show_growth();
         self.status = gone
             .as_ref()
@@ -201,6 +201,7 @@ impl Browser {
         self.show_growth();
         self.follow_place();
         if finished && let Some(rescan) = self.rescan.take() {
+            self.drop_vanished_highlight();
             let node = self.tree.node(rescan.folder);
             self.status = Some(rescan_summary(
                 &rescan,

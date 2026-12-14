@@ -7,12 +7,14 @@ The **Disk** tab scans a directory in parallel and shows, while the scan runs an
 - the **folder list**, sorted by size, with share of the parent and file counts;
 - the **extensions list**, with the space each file type takes and its colour;
 - a **treemap** of the current folder: every file is a rectangle proportional to its size,
-  coloured by extension.
+  coloured by extension. Select an extension to highlight all its files in the treemap.
 
 When Docker is installed, the **Docker** tab lists images, containers, volumes and
 build cache by size, with what uses each one, to see at a glance what can be cleaned up.
 
 ![The Disk tab: folder list, extensions and treemap of a sample directory](docs/screenshots/disk.png)
+
+![The jpg files highlighted in the treemap, everything else dimmed](docs/screenshots/highlight.png)
 
 ![The Docker tab: images by size, with the containers that use them](docs/screenshots/docker.png)
 
@@ -192,7 +194,7 @@ Options:
 | `PgUp` `PgDn`          | Move by one page                                        |
 | `Home` `End` / `g` `G` | First / last entry                                      |
 | `Space`                | Mark or unmark the selected entry, then move down       |
-| `Esc`                  | Unmark everything; with nothing marked, quit            |
+| `Esc`                  | Stop highlighting an extension; then unmark everything; with neither, quit |
 | `q` `Ctrl-C`           | Quit                                                    |
 | **Disk tab**           |                                                         |
 | `Enter` `→` / `l`      | Open the selected folder                                |
@@ -201,6 +203,11 @@ Options:
 | `d` / `Delete`         | Move the marked entries, or the selected one, to the trash (asks for confirmation; once the scan is over) |
 | `r`                    | Rescan the selected folder, or the current one when a file is selected (once the scan is over) |
 | `R`                    | Rescan the current folder; in the top folder, everything |
+| `e`                    | Move the keys to the extensions table and back (highlights its first row if nothing is) |
+| `x`                    | Highlight the extension of the selected file; again, stop |
+| **In the extensions table** (after `e`; other keys act as usual) | |
+| `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `Home` `End` / `g` `G` | Highlight another extension |
+| `Enter` / `e`          | Back to the folder list, keeping the highlight          |
 | **Docker tab**         |                                                         |
 | `←` `→` / `h` `l`      | Images, containers, volumes, build cache                |
 | `d` / `Delete`         | Remove the marked images or stopped containers, or delete the marked unused volumes; with nothing marked, the selected one (asks for confirmation) |
@@ -224,6 +231,8 @@ Options:
 | Double click a folder          | Open it (in the list or in the treemap)        |
 | Click in the treemap           | Select the entry under the pointer             |
 | Right click in list or treemap | Go to the parent folder                        |
+| Click an extension             | Highlight its files; on the highlighted one, stop |
+| Wheel over the extensions      | Highlight another extension                    |
 | Click a folder in the path     | Go to that folder (path at the top of the screen) |
 
 Rescanning has no mouse action on purpose: it reads the disk again, possibly for a long
@@ -242,6 +251,17 @@ Disk tab, marks stay while you move between folders, and an entry inside a marke
 goes with the folder. In the Docker tab, marked entries that cannot be removed (an image
 or volume still used by a container, a running container) are listed in the dialog as
 left alone, with the reason. What could not be removed stays marked.
+
+**Highlighting an extension** shows where its files are, as in WinDirStat: in the treemap
+the files of that extension keep their colour, while every other file (and every folder too
+small to show its contents) turns dim grey, so the selection's white border and the marks'
+yellow ones stay easy to see. The extension's row in the table is drawn in its colour, and
+the treemap's title says how many of its files the current folder holds, with their size
+and share of the folder (counting the folders below). Pick it with `e` and the arrows, with
+`x` on a file of that type, or with a click on its row; the highlight stays while you move
+between folders, mark, toggle the size mode or rescan, and follows the extension when the
+table is re-ranked. `Esc` stops it (before unmarking), and so does trashing the last files
+of that extension.
 
 **While the scan runs** everything above can already be browsed: the list, the
 extensions and the treemap appear at once and grow as folders are read, a few times per second. The list's title says `scanning, sizes so far` and the
@@ -370,6 +390,7 @@ src/
 │   ├── scanning.rs      disk scan in the background, its listings added to the tree
 │   ├── disk.rs          disk tab: navigation, size modes, move to trash, growing while scanning
 │   ├── disk/rescan.rs   reading a folder again, and finding the user's place in it
+│   ├── disk/highlight.rs highlighting an extension: the table's cursor, its total here
 │   ├── docker.rs        Docker tab: views, background loading, removals
 │   ├── cleanup.rs       the cleanup dialog and its background job
 │   ├── dialog.rs        confirmation buttons: focus, keys, clicks
@@ -440,8 +461,17 @@ src/
   folder holding the first name, or a folder above both, is rescanned too.
 - **Treemap**: the squarified algorithm lays out rectangles; each terminal cell shows two
   vertical pixels with `▀`, files get a cushion-like shading so neighbours stay distinct.
-  The painted map is cached and rebuilt only when folder, size mode or window size change,
-  or, while scanning, when the folder shown grew or the extension colours changed.
+  The painted map is cached and rebuilt only when folder, size mode, highlighted extension
+  or window size change, or, while scanning, when the folder shown grew or the extension
+  colours changed.
+- **Highlighting** names the extension, not a row of the table, so it survives re-ranking
+  (colours shift while scanning and after a size mode toggle) and a rescan that drops the
+  extension for a while; it is forgotten only when, with nothing being read, no file has it
+  any more. Painting a highlighted map costs the same as a plain one: each visible file's
+  extension is already read to colour it. The total shown in the title walks the whole
+  current folder, comparing extensions without allocating (about 40 ms for 2 million
+  files), so it is kept until the folder, the extension or the folder's contents change,
+  and while the scan or a rescan adds entries it is counted again at most once a second.
 - **Move to trash** uses the system trash (freedesktop trash on Linux, Recycle Bin on
   Windows, Trash on macOS) through the [`trash`](https://crates.io/crates/trash) crate.
   Marked entries are moved one after the other, with a progress count. The move runs on
@@ -517,7 +547,7 @@ Pull requests and pushes to `main` run `.github/workflows/ci.yml`: `cargo fmt --
 - [ ] Other actions on the selection: open in file manager, copy path
 - [x] Show the tree progressively while scanning
 - [x] Rescan the selected folder
-- [ ] Highlight in the treemap all files of the selected extension
+- [x] Highlight in the treemap all files of the selected extension
 - [x] Mouse support: click, double click, wheel, path and tabs
 - [ ] Group versioned names (`libfoo.so.1.2`) under their real extension
 - [ ] Lower memory per node for very large disks
