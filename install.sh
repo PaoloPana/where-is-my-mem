@@ -11,8 +11,9 @@
 #   --uninstall       remove the binary from the install directory
 #   -h, --help        show this help
 #
-# While the repository is private, set GITHUB_TOKEN or GH_TOKEN to a token that can
-# read it, or be logged in with the GitHub CLI (`gh auth login`).
+# Downloads come from the public release pages on github.com (no API, no token).
+# WIMM_DOWNLOAD_BASE replaces https://github.com/PaoloPana/where-is-my-mem/releases,
+# e.g. for a mirror laid out the same way (<base>/latest, <base>/download/<tag>/<file>).
 #
 # The whole script is a function called on the last line, so a truncated download
 # runs nothing. It only writes the binary in the install directory and a temporary
@@ -22,8 +23,14 @@ set -eu
 
 wimm_install() {
     BIN=where-is-my-mem
-    REPO=${WIMM_REPO:-PaoloPana/where-is-my-mem}
-    API=https://api.github.com/repos/$REPO
+    REPO=PaoloPana/where-is-my-mem
+    BASE=${WIMM_DOWNLOAD_BASE:-https://github.com/$REPO/releases}
+    BASE=${BASE%/}
+    # Only HTTPS, unless a mirror on plain HTTP was asked for explicitly.
+    case $BASE in
+        http://*) PROTO='=http,https' ;;
+        *) PROTO='=https' ;;
+    esac
 
     version=${WIMM_VERSION:-}
     dir=${WIMM_INSTALL_DIR:-}
@@ -69,17 +76,19 @@ wimm_install() {
 
     detect_target
     detect_tools
-    find_token
 
     tmp=$(mktemp -d 2>/dev/null || mktemp -d -t wimm)
     # Cleanup on exit and on interruption (the EXIT trap also runs after a signal exit).
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
+    trap 'exit 141' PIPE
 
-    fetch_release "$version"
-    tag=$(json_field tag_name <"$tmp/release.json")
-    [ -n "$tag" ] || die "could not read the release tag from the GitHub API response"
+    if [ -n "$version" ]; then
+        tag=$version
+    else
+        latest_tag
+    fi
     new_version=${tag#v}
 
     installed=$(installed_version)
@@ -96,11 +105,8 @@ wimm_install() {
         fi
     fi
 
-    archive=$BIN-$tag-$target.tar.gz
-    archive_url=$(asset_url "$archive")
-    [ -n "$archive_url" ] || die "release $tag has no $archive"
-    sum_url=$(asset_url "$archive.sha256")
-    [ -n "$sum_url" ] || die "release $tag has no $archive.sha256"
+    # The small checksum file first: it also tells whether the release exists.
+    fetch_checksum
 
     if [ "$installed" = "$new_version" ]; then
         say "reinstalling $BIN $new_version ($target)"
@@ -109,10 +115,8 @@ wimm_install() {
     else
         say "installing $BIN $new_version ($target)"
     fi
-    download "$archive_url" "$tmp/$archive" application/octet-stream ||
-        download_failed "$archive"
-    download "$sum_url" "$tmp/$archive.sha256" application/octet-stream ||
-        download_failed "$archive.sha256"
+    download "$BASE/download/$tag/$archive" "$tmp/$archive" ||
+        die "download of $archive failed ($(describe_status))"
 
     expected=$(awk 'NR == 1 { print tolower($1) }' "$tmp/$archive.sha256")
     actual=$(sha256_of "$tmp/$archive")
@@ -160,8 +164,6 @@ Options:
   --force           reinstall even if this version is already installed
   --uninstall       remove the binary from the install directory
   -h, --help        show this help
-
-While the repository is private, set GITHUB_TOKEN or GH_TOKEN, or log in with `gh`.
 EOF
 }
 
@@ -225,15 +227,6 @@ detect_tools() {
     fi
 }
 
-find_token() {
-    token=${GITHUB_TOKEN:-${GH_TOKEN:-}}
-    token_from=GITHUB_TOKEN/GH_TOKEN
-    if [ -z "$token" ] && command -v gh >/dev/null 2>&1; then
-        token=$(gh auth token 2>/dev/null || true)
-        token_from="gh auth token"
-    fi
-}
-
 sha256_of() {
     case $hasher in
         sha256sum) sha256sum "$1" | awk '{ print tolower($1) }' ;;
@@ -242,41 +235,16 @@ sha256_of() {
     esac
 }
 
-# download URL OUT ACCEPT: sets $status to the HTTP status; fails unless it is 2xx.
-# The token goes only to api.github.com: curl drops it when a redirect leaves the
-# host, and wget, which would resend it, stops at the redirect and follows it
-# in a second request without the token.
+# download URL OUT: follows redirects; sets $status to the HTTP status (000 when the
+# server could not be reached) and fails unless it is 2xx.
 download() {
     status=000
-    auth=
-    case $1 in
-        https://api.github.com/*) [ -z "$token" ] || auth="Authorization: Bearer $token" ;;
-    esac
     if [ "$downloader" = curl ]; then
-        if [ -n "$auth" ]; then
-            status=$(curl -sSL --proto '=https' --tlsv1.2 -o "$2" -w '%{http_code}' \
-                -H "Accept: $3" -H "$auth" "$1") || true
-        else
-            status=$(curl -sSL --proto '=https' --tlsv1.2 -o "$2" -w '%{http_code}' \
-                -H "Accept: $3" "$1") || true
-        fi
+        status=$(curl -sSL --proto "$PROTO" --proto-redir "$PROTO" -o "$2" -w '%{http_code}' "$1") ||
+            true
     else
-        if [ -n "$auth" ]; then
-            wget -q -S --max-redirect=0 -O "$2" --header="Accept: $3" --header="$auth" "$1" \
-                2>"$tmp/headers" || true
-            status=$(wget_status)
-            case $status in
-                30[1278])
-                    location=$(awk 'tolower($1) == "location:" { l = $2 } END { print l }' "$tmp/headers" | tr -d '\r')
-                    [ -n "$location" ] || return 1
-                    wget -q -S -O "$2" --header="Accept: $3" "$location" 2>"$tmp/headers" || true
-                    status=$(wget_status)
-                    ;;
-            esac
-        else
-            wget -q -S -O "$2" --header="Accept: $3" "$1" 2>"$tmp/headers" || true
-            status=$(wget_status)
-        fi
+        wget -q -S -O "$2" "$1" 2>"$tmp/headers" || true
+        status=$(wget_status)
     fi
     case $status in
         2??) return 0 ;;
@@ -284,86 +252,70 @@ download() {
     esac
 }
 
-download_failed() {
-    if [ "$status" = 404 ] && [ -z "$token" ]; then
-        die "download of $1 failed (HTTP 404).
-$(private_hint)"
+# redirect_of URL: the Location the URL redirects to, without following it.
+redirect_of() {
+    status=000
+    if [ "$downloader" = curl ]; then
+        out=$(curl -sS --proto "$PROTO" -o /dev/null -w '%{http_code} %{redirect_url}' "$1") || true
+        status=${out%% *}
+        location=${out#* }
+        [ "$location" != "$out" ] || location=
+    else
+        wget -q -S --max-redirect=0 -O /dev/null "$1" 2>"$tmp/headers" || true
+        status=$(wget_status)
+        location=$(awk 'tolower($1) == "location:" { l = $2 } END { print l }' "$tmp/headers" |
+            tr -d '\r')
     fi
-    die "download of $1 failed (HTTP $status)"
-}
-
-private_hint() {
-    printf '%s\n' "The repository may be private: anonymous downloads only work once it is public.
-Set GITHUB_TOKEN (or GH_TOKEN) to a token that can read $REPO, or log in with
-\`gh auth login\`, and run the installer again."
 }
 
 wget_status() {
     awk '$1 ~ /^HTTP\// { s = $2 } END { print s ? s : "000" }' "$tmp/headers"
 }
 
-# fetch_release [TAG]: the release metadata, into $tmp/release.json.
-fetch_release() {
-    if [ -z "$1" ]; then
-        what="the latest release"
-        download "$API/releases/latest" "$tmp/release.json" application/vnd.github+json && return 0
-    else
-        what="release $1"
-        download "$API/releases/tags/$1" "$tmp/release.json" application/vnd.github+json && return 0
-        # Accept 0.1.0 for a tag v0.1.0 and the other way round.
-        case $1 in
-            v*) alt=${1#v} ;;
-            *) alt=v$1 ;;
-        esac
-        if [ "$status" = 404 ]; then
-            download "$API/releases/tags/$alt" "$tmp/release.json" application/vnd.github+json &&
-                return 0
-            status=404
-        fi
-    fi
+describe_status() {
     case $status in
-        404)
-            if [ -z "$token" ]; then
-                die "$what of $REPO was not found (HTTP 404).
-$(private_hint)"
-            fi
-            die "$what of $REPO was not found (HTTP 404) with the token from $token_from.
-Check the version, and that the token can read $REPO (fine-grained tokens need
-Contents: read on it)."
-            ;;
-        401) die "GitHub rejected the token from $token_from (HTTP 401); it may have expired" ;;
-        403 | 429) die "GitHub refused the request (HTTP $status), possibly the API rate limit; set GITHUB_TOKEN to raise it" ;;
-        000) die "could not reach api.github.com; check your network connection" ;;
-        *) die "could not get $what of $REPO (HTTP $status)" ;;
+        000) echo "could not connect; check your network connection" ;;
+        *) echo "HTTP $status" ;;
     esac
 }
 
-# Flatten the JSON to one "key":value per line. Release names, tags and asset names
-# have no commas or braces, which is all this needs.
-json_lines() {
-    # shellcheck disable=SC2020 # each of the five characters becomes a newline
-    tr ',{}[]' '\n\n\n\n\n' | sed 's/^[[:space:]]*//; s/"[[:space:]]*:[[:space:]]*/":/'
+# latest_tag: sets $tag from where <base>/latest redirects (.../releases/tag/<tag>).
+latest_tag() {
+    redirect_of "$BASE/latest"
+    case $location in
+        */releases/tag/?*) tag=${location##*/releases/tag/} ;;
+        *)
+            case $status in
+                30?) die "$REPO has no published release yet" ;;
+                404) die "could not find the latest release at $BASE/latest (HTTP 404: the repository does not exist or is not public)" ;;
+                *) die "could not find the latest release at $BASE/latest ($(describe_status))" ;;
+            esac
+            ;;
+    esac
 }
 
-json_field() {
-    json_lines | sed -n "s/^\"$1\":\"\\([^\"]*\\)\".*/\\1/p" | head -n 1
-}
-
-# asset_url NAME: where to download that asset of the release, empty if absent.
-# With a token, the API URL (the only one that works for a private repository);
-# without, the public download URL.
-asset_url() {
-    json_lines <"$tmp/release.json" | awk -v name="$1" -v api="${token:+1}" '
-        /^"url":"https:\/\/api\.github\.com\/repos\/.*\/releases\/assets\/[0-9]+"/ {
-            u = substr($0, 8); sub(/"$/, "", u); next
-        }
-        /^"browser_download_url":/ {
-            b = substr($0, 25); sub(/"$/, "", b)
-            if (n == name) { print (api ? u : b); exit }
-            next
-        }
-        /^"name":/ { n = substr($0, 9); sub(/"$/, "", n) }
-    '
+# fetch_checksum: downloads $archive.sha256 for $tag, trying v<tag> / <tag> without
+# the v when an explicit version is not found; sets $archive.
+fetch_checksum() {
+    archive=$BIN-$tag-$target.tar.gz
+    download "$BASE/download/$tag/$archive.sha256" "$tmp/$archive.sha256" && return 0
+    if [ "$status" = 404 ] && [ -n "$version" ]; then
+        case $tag in
+            v*) alt=${tag#v} ;;
+            *) alt=v$tag ;;
+        esac
+        alt_archive=$BIN-$alt-$target.tar.gz
+        if download "$BASE/download/$alt/$alt_archive.sha256" "$tmp/$alt_archive.sha256"; then
+            tag=$alt
+            archive=$alt_archive
+            return 0
+        fi
+        status=404
+    fi
+    case $status in
+        404) die "release $tag not found, or it has no $archive (see https://github.com/$REPO/releases)" ;;
+        *) die "download of $archive.sha256 failed ($(describe_status))" ;;
+    esac
 }
 
 installed_version() {
@@ -415,6 +367,5 @@ check_path() {
 }
 
 SUDO=
-token=
 tmp=
 wimm_install "$@"
