@@ -405,7 +405,6 @@ cargo fmt --check
 - [x] Docker tab: prune the build cache
 - [x] Docker tab: bulk cleanup of unused images, stopped containers and unattached volumes
 - [x] Mark several entries and act on them at once; confirmation buttons answered with Enter
-- [ ] Other actions on the selection: open in file manager, copy path
 - [x] Show the tree progressively while scanning
 - [x] Rescan the selected folder
 - [x] Highlight in the treemap all files of the selected extension
@@ -418,6 +417,7 @@ cargo fmt --check
 - [ ] Help dialog on F1 listing the actions (move, remove, …)
 - [ ] Docker tab as a plugin, so that more plugins can be installed later
 - [ ] Trash view: empty the trash, permanently delete or restore selected files
+- [ ] Other actions on the selection: open in file manager, copy path
 
 ## License
 
