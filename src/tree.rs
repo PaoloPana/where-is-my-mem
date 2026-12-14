@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::links::HardLinks;
 use crate::scan::{Entry, EntryKind, HardLink, LinkKey};
 
@@ -34,9 +36,11 @@ impl NodeId {
 }
 
 /// Which size the tree is measured and sorted by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum SizeMode {
     /// Space actually allocated on disk, like `du`.
+    #[default]
     Disk,
     /// Logical file length, like `du --apparent-size`.
     Apparent,

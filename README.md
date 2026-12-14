@@ -13,7 +13,7 @@ cleaned up.
 ![The Docker tab: images by size, with the containers that use them](docs/screenshots/docker.png)
 
 **Contents:** [Install](#how-to-install) · [Usage](#usage) · [Keys](#keys) ·
-[Mouse](#mouse) · [Disk tab](#disk-tab) · [Docker tab](#docker-tab) ·
+[Mouse](#mouse) · [Settings](#settings) · [Disk tab](#disk-tab) · [Docker tab](#docker-tab) ·
 [Development](#development) · [Roadmap](#roadmap) ·
 [Architecture](docs/ARCHITECTURE.md)
 
@@ -170,6 +170,7 @@ The treemap uses 24-bit colours; most modern terminals support them.
 | `Home` `End` / `g` `G` | First / last entry                                  |
 | `Space`                | Mark or unmark the selected entry, then move down   |
 | `Esc`                  | Stop highlighting an extension, then unmark everything; with neither, quit |
+| `s`                    | Open the [settings](#settings)                      |
 | `q` `Ctrl-C`           | Quit                                                |
 
 **Disk tab**
@@ -179,7 +180,7 @@ The treemap uses 24-bit colours; most modern terminals support them.
 | `Enter` `→` / `l`     | Open the selected folder                                                 |
 | `Backspace` `←` / `h` | Go to the parent folder                                                  |
 | `a`                   | Toggle disk usage / apparent size                                        |
-| `d` / `Delete`        | Move the marked entries, or the selected one, to the trash ¹             |
+| `d` / `Delete`        | Move the marked entries, or the selected one, to the trash (or delete them, see [settings](#settings)) ¹ |
 | `r`                   | Rescan the selected folder, or the current one when a file is selected ² |
 | `R`                   | Rescan the current folder; in the top folder, everything ²               |
 | `e`                   | Move the keys to the extensions table and back ³                         |
@@ -203,14 +204,15 @@ the highlight; other keys act as usual. Entering with nothing highlighted picks 
 
 **Dialogs**
 
-| Key                    | Confirmation                                        | Cleanup dialog                  |
-|------------------------|-----------------------------------------------------|---------------------------------|
-| `Enter`                | Press the highlighted button (the action, at first) | Same                            |
-| `←` `→` `h` `l` `Tab`  | Highlight the other button                          | Same                            |
-| `y`                    | Confirm at once                                     | Run at once                     |
-| `n` `Esc` `q`          | Cancel at once                                      | Same                            |
-| `↑` `↓` / `k` `j`      | —                                                   | Move between the options        |
-| `Space` / `1` `2` `3`  | —                                                   | Tick or untick an option        |
+| Key                    | Confirmation                                        | Cleanup dialog                  | Settings                       |
+|------------------------|-----------------------------------------------------|---------------------------------|--------------------------------|
+| `Enter`                | Press the highlighted button (the action, at first) | Same                            | Same (Save, at first)          |
+| `Tab`                  | Highlight the other button                          | Same                            | Same                           |
+| `←` `→` `h` `l`        | Highlight the other button                          | Same                            | Change the highlighted setting |
+| `y`                    | Confirm at once                                     | Run at once                     | Save at once                   |
+| `n` `Esc` `q`          | Cancel at once                                      | Same                            | Same                           |
+| `↑` `↓` / `k` `j`      | —                                                   | Move between the options        | Move between the settings      |
+| `Space` / `1` `2` `3`  | —                                                   | Tick or untick an option        | Change a setting               |
 
 An open dialog takes every key; other keys do nothing. So `d`, `p` or `c` followed by
 `Enter` runs the action.
@@ -239,6 +241,34 @@ An open dialog takes every key; other keys do nothing. So `d`, `p` or `c` follow
 - To select text, hold `Shift` (`Option` in iTerm2) in most terminals, or start with
   `--no-mouse` to leave the mouse to the terminal entirely. Some terminals reserve
   `Ctrl` + click: use `Space` to mark there.
+
+### Settings
+
+`s` opens the settings dialog from either tab. Changes take effect when you press Save
+(Cancel or `Esc` drops them), and are saved for the next start.
+
+| Setting       | Values                                     | Meaning                                                                     |
+|---------------|--------------------------------------------|-----------------------------------------------------------------------------|
+| Size mode     | disk usage (default), apparent size        | What the disk tab measures and sorts by; `a` still toggles it for a while   |
+| Delete with d | move to the trash (default), delete permanently | What `d` does in the disk tab; deleted entries cannot be restored      |
+
+- The dialog opens with the size mode shown on screen, so after `a` a Save keeps that mode
+  for the next start too. `--apparent` overrides the saved mode for one run.
+- With *delete permanently*, the confirmation is titled **Delete permanently** and says
+  that it cannot be undone. Folders are deleted with everything in them; links are removed,
+  never followed. If a folder can only be deleted in part, the footer says so: rescan it
+  (`r`) to see what is left.
+- The settings are kept in `where-is-my-mem/config.toml` in the configuration folder:
+  `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS,
+  `%APPDATA%` on Windows. The dialog shows the path. It is a small TOML file:
+
+  ```toml
+  size-mode = "apparent"   # or "disk"
+  delete = "trash"         # or "permanent"
+  ```
+
+  Missing settings take their defaults. If the file cannot be read, the footer says so at
+  start and the defaults are used; saving from the dialog replaces it.
 
 ### Marks
 
@@ -285,8 +315,9 @@ The scan runs in parallel and everything can be browsed while it runs:
     and so does moving the last files of that extension to the trash.
 - **Moving to the trash** (`d`) waits for the scan to finish, and `d` says so: the dialog
   would show partial sizes and the scanner may still be reading the folders that would go.
-  Marks made meanwhile are kept. The app never deletes files directly: they go to the
-  system trash, and disk space is freed only when you empty it.
+  Marks made meanwhile are kept. Unless the [settings](#settings) say to delete
+  permanently, the app never deletes files directly: they go to the system trash, and disk
+  space is freed only when you empty it.
 - **Rescanning** (`r`, `R`) shows changes made on disk after the scan (e.g. after cleaning
   up outside the app) without restarting or reading everything again:
   - the folder empties and fills again as it is read, with `rescanning, sizes so far` in
@@ -419,7 +450,7 @@ cargo fmt --check
 - [x] Group versioned names (`libfoo.so.1.2`) under their real extension
 - [x] Lower memory per node for very large disks
 - [x] Progress bar while the disk scan runs (or an animation on the folders being scanned)
-- [ ] Settings dialog (size mode, move to the trash or delete directly, …), saved locally
+- [x] Settings dialog (size mode, move to the trash or delete directly, …), saved locally
 - [ ] Standard actions on the F1–F12 keys
 - [ ] Help dialog on F1 listing the actions (move, remove, …)
 - [ ] Docker tab as a plugin, so that more plugins can be installed later

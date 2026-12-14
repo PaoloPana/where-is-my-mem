@@ -6,6 +6,7 @@ mod extensions;
 mod format;
 mod links;
 mod scan;
+mod settings;
 mod tree;
 mod treemap;
 mod ui;
@@ -18,8 +19,9 @@ use clap::Parser;
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 
-use crate::app::App;
+use crate::app::{App, Status};
 use crate::scan::ScanOptions;
+use crate::settings::Settings;
 use crate::tree::SizeMode;
 
 #[derive(Debug, Parser)]
@@ -79,15 +81,29 @@ fn main() -> Result<()> {
         bail!("{} is not a directory", root.display());
     }
 
+    // A settings file that cannot be read is reported, not fatal: the
+    // defaults are used, and saving from the dialog replaces it.
+    let settings_path = settings::default_path();
+    let (settings, settings_error) = match settings_path.as_deref().map(Settings::load) {
+        Some(Ok(settings)) => (settings, None),
+        Some(Err(e)) => (Settings::default(), Some(e)),
+        None => (Settings::default(), None),
+    };
     let mode = if cli.apparent {
         SizeMode::Apparent
     } else {
-        SizeMode::Disk
+        settings.size_mode
     };
     let opts = ScanOptions {
         cross_mounts: cli.cross_mounts,
     };
-    let app = App::start(root, opts, mode, cli.threads)?;
+    let mut app = App::start(root, opts, mode, cli.threads, settings, settings_path)?;
+    if let (Some(error), Some(path)) = (settings_error, &app.settings_path) {
+        app.disk.status = Some(Status::Error(format!(
+            "Cannot read the settings in {}: {error}; using the defaults",
+            path.display()
+        )));
+    }
     ratatui::run(|terminal| {
         let _mouse = (!cli.no_mouse).then(MouseCapture::enable).transpose()?;
         app.run(terminal)

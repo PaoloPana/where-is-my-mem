@@ -16,6 +16,7 @@ src/
 │   ├── disk/highlight.rs highlighting an extension: the table's cursor, its total here
 │   ├── docker.rs        Docker tab: views, background loading, removals
 │   ├── cleanup.rs       the cleanup dialog and its background job
+│   ├── settings.rs      the settings dialog: rows, values, keys, clicks
 │   ├── dialog.rs        confirmation buttons: focus, keys, clicks
 │   ├── list.rs          selection, marks and scrolling of a list
 │   └── mouse.rs         double clicks, rows under the pointer
@@ -31,10 +32,12 @@ src/
 │   ├── volume.rs        volumes and who mounts them
 │   ├── build_cache.rs   build cache records
 │   └── cleanup.rs       what a cleanup removes, and running it
+├── settings.rs          the settings and their TOML file
 ├── format.rs            human-readable sizes, counts and ages
 └── ui/
     ├── mod.rs           tab bar, disk tab layout, dialogs, shared helpers
     ├── treemap_view.rs  paints the treemap with half-block "pixels"
+    ├── settings_view.rs the settings dialog, over either tab
     ├── docker_view.rs   Docker tab: views bar, shared table and details, dialog
     └── docker_view/     one file per view, and the cleanup dialog
 ```
@@ -164,6 +167,26 @@ src/
   every parent folder and from the extension statistics, without rescanning. A
   hard-linked file still linked elsewhere in the tree is counted there from then on.
 - Disk space is actually freed only when the trash is emptied.
+
+### Deleting permanently
+
+- With the *delete permanently* setting, the same job runs `remove_dir_all` or
+  `remove_file` instead of the trash, on `symlink_metadata` so links are removed rather
+  than followed. The tree is updated the same way afterwards.
+- A folder that fails half way may be partly gone while the tree still counts all of it;
+  the error says to rescan it rather than guessing what is left.
+
+## Settings
+
+- `Settings` is a plain struct with serde defaults, saved as TOML with kebab-case keys.
+  Missing keys take their defaults and unknown ones are ignored, so files from other
+  versions keep loading.
+- The file is written to a temporary name and renamed over the old one, so a failed write
+  never leaves a truncated file.
+- The dialog edits a copy and the app applies it only on Save. It belongs to the app, not
+  to a tab, and takes every key and click while open, before the tabs' own dialogs.
+- Saved settings take effect even when the file cannot be written; the footer says why
+  they were not saved.
 
 ## Mouse
 
