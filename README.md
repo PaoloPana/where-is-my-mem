@@ -521,3 +521,7 @@ Pull requests and pushes to `main` run `.github/workflows/ci.yml`: `cargo fmt --
 - [x] Mouse support: click, double click, wheel, path and tabs
 - [ ] Group versioned names (`libfoo.so.1.2`) under their real extension
 - [ ] Lower memory per node for very large disks
+
+## License
+
+MIT, see [LICENSE](LICENSE).
