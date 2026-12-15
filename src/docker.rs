@@ -18,7 +18,7 @@ mod volume;
 
 pub use build_cache::{CacheRecord, CacheStatus, prune_build_cache};
 pub use cleanup::{CleanupOption, CleanupPlan, CleanupReport, Selection, run_cleanup};
-pub use container::{Container, Mount, remove_container};
+pub use container::{Container, Mount, remove_container, state_label};
 pub use image::{Image, ImageStatus, remove_image};
 pub use volume::{Volume, VolumeStatus, is_anonymous_name, remove_volume};
 
@@ -28,6 +28,8 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+
+use crate::i18n::tr;
 
 /// IDs passed to a single `docker inspect`, to stay well below command-line
 /// length limits (about 32k characters on Windows).
@@ -124,8 +126,7 @@ struct DfVerbose {
 
 fn read_df_verbose() -> Result<DfVerbose, String> {
     let output = run(&["system", "df", "--verbose", "--format", "{{json .}}"])?;
-    serde_json::from_str(&output)
-        .map_err(|e| format!("unexpected output from docker system df: {e}"))
+    serde_json::from_str(&output).map_err(|e| tr!("unexpected output from docker system df: {}", e))
 }
 
 /// The value of `name` in `row` as text; empty when missing.
@@ -165,7 +166,7 @@ fn run(args: &[&str]) -> Result<String, String> {
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("cannot run docker: {e}"))?;
+        .map_err(|e| tr!("cannot run docker: {}", e))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
@@ -190,13 +191,13 @@ fn inspect<T: DeserializeOwned>(
             .args(batch)
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("cannot run docker: {e}"))?;
+            .map_err(|e| tr!("cannot run docker: {}", e))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         if !output.status.success() && !stdout.trim_start().starts_with('[') {
             return Err(error_message(&output.stderr));
         }
         let parsed: Vec<T> = serde_json::from_str(&stdout)
-            .map_err(|e| format!("unexpected output from docker {kind} inspect: {e}"))?;
+            .map_err(|e| tr!("unexpected output from docker {} inspect: {}", kind, e))?;
         all.extend(parsed);
     }
     Ok(all)
@@ -209,7 +210,7 @@ fn error_message(stderr: &[u8]) -> String {
         .trim()
         .trim_start_matches("Error response from daemon: ");
     if text.is_empty() {
-        "docker failed without an error message".to_owned()
+        tr!("docker failed without an error message").to_owned()
     } else {
         text.to_owned()
     }
@@ -233,12 +234,12 @@ fn list_containers(containers: &[Container]) -> String {
     let mut list = containers
         .iter()
         .take(SHOWN)
-        .map(|c| format!("{} ({})", c.name, c.state))
+        .map(|c| format!("{} ({})", c.name, container::state_label(&c.state)))
         .collect::<Vec<_>>()
         .join(", ");
     let more = containers.len().saturating_sub(SHOWN);
     if more > 0 {
-        list.push_str(&format!(" and {more} more"));
+        list.push_str(&tr!(" and {} more", more));
     }
     list
 }

@@ -32,6 +32,7 @@ use ratatui::crossterm::event::{
 use ratatui::layout::{Position, Rect};
 
 use crate::docker as docker_cli;
+use crate::i18n::{self, tr};
 use crate::scan::ScanOptions;
 use crate::settings::Settings;
 use crate::tree::SizeMode;
@@ -258,16 +259,18 @@ impl App {
             self.disk.toggle_mode();
         }
         self.disk.delete = settings.delete;
+        i18n::set_language(settings.language.resolve());
         let status = match &self.settings_path {
             Some(path) => match settings.save(path) {
-                Ok(()) => Status::Info(format!("Settings saved to {}", path.display())),
-                Err(e) => Status::Error(format!(
-                    "Settings applied but not saved to {}: {e}",
-                    path.display()
+                Ok(()) => Status::Info(tr!("Settings saved to {}", path.display())),
+                Err(e) => Status::Error(tr!(
+                    "Settings applied but not saved to {}: {}",
+                    path.display(),
+                    e
                 )),
             },
             None => Status::Error(
-                "Settings applied but not saved: no configuration folder found".to_owned(),
+                tr!("Settings applied but not saved: no configuration folder found").to_owned(),
             ),
         };
         self.set_status(Some(status));

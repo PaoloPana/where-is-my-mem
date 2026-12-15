@@ -9,6 +9,7 @@ use std::path::Path;
 
 use ratatui::style::Color;
 
+use crate::i18n::tr;
 use crate::scan::{Entry, EntryKind};
 use crate::tree::{NodeId, SizeMode, Tree};
 
@@ -50,7 +51,7 @@ impl ExtStat {
 
     pub fn label(&self) -> &str {
         if self.ext.is_empty() {
-            "(none)"
+            tr!("(none)")
         } else {
             &self.ext
         }

@@ -13,15 +13,16 @@ use super::{
 use crate::app::DockerTab;
 use crate::docker::{Image, ImageStatus};
 use crate::format::{human_count, human_size_decimal};
+use crate::i18n::{tr, tr_key};
 use crate::ui::truncate_left;
 
 const COLUMNS: [Column; 6] = [
-    column("Image", Constraint::Fill(1)),
-    column("ID", Constraint::Length(12)),
-    column("Created", Constraint::Length(15)),
-    right("Size", Constraint::Length(10)),
-    column("Containers", Constraint::Length(21)),
-    column("Status", Constraint::Length(11)),
+    column(tr_key!("Image"), Constraint::Fill(1)),
+    column(tr_key!("ID"), Constraint::Length(12)),
+    column(tr_key!("Created"), Constraint::Length(15)),
+    right(tr_key!("Size"), Constraint::Length(10)),
+    column(tr_key!("Containers"), Constraint::Length(21)),
+    column(tr_key!("Status"), Constraint::Length(11)),
 ];
 
 fn color(status: ImageStatus) -> Color {
@@ -60,7 +61,7 @@ pub(super) fn render(
         Listing {
             columns: &COLUMNS,
             len: images.len(),
-            empty: Line::from("No images.").dim(),
+            empty: Line::from(tr!("No images.")).dim(),
         },
         |range| {
             images[range]
@@ -90,43 +91,43 @@ pub(super) fn render(
 fn detail_lines(image: &Image, now: i64) -> Vec<Line<'static>> {
     let status_value = image.status();
     let tags = if image.tags.is_empty() {
-        Span::raw("none").dim()
+        Span::raw(tr!("none")).dim()
     } else {
         Span::raw(image.tags.join(", "))
     };
     let created = match &image.created {
         Some(raw) => format!("{} ({})", display_date(raw), age(Some(raw), now)),
-        None => "unknown".to_owned(),
+        None => tr!("unknown").to_owned(),
     };
     let removable = if image.removal_blocker().is_none() {
-        "  Press d to remove it."
+        tr!("  Press d to remove it.")
     } else {
         ""
     };
     vec![
         field(
-            "Status",
+            tr!("Status"),
             vec![
                 status_span(status_value.label(), color(status_value)).bold(),
                 Span::raw(format!("  {}", status_value.explanation())),
                 Span::raw(removable).dim(),
             ],
         ),
-        field("Tags", vec![tags]),
-        field("ID", vec![Span::raw(image.id.clone())]),
-        field("Created", vec![Span::raw(created)]),
+        field(tr!("Tags"), vec![tags]),
+        field(tr!("ID"), vec![Span::raw(image.id.clone())]),
+        field(tr!("Created"), vec![Span::raw(created)]),
         field(
-            "Size",
+            tr!("Size"),
             vec![
                 Span::raw(human_size_decimal(image.size)).bold(),
-                Span::raw(format!(" ({} bytes)", human_count(image.size))).dim(),
+                Span::raw(tr!(" ({} bytes)", human_count(image.size))).dim(),
             ],
         ),
-        field("Containers", vec![users_list(&image.containers)]),
+        field(tr!("Containers"), vec![users_list(&image.containers)]),
         Line::default(),
-        Line::from(
-            "Sizes include layers shared with other images; the total at the top counts them once.",
-        )
+        Line::from(tr!(
+            "Sizes include layers shared with other images; the total at the top counts them once."
+        ))
         .dim(),
     ]
 }
@@ -138,21 +139,21 @@ const DIALOG_TAGS: usize = 3;
 pub(super) fn confirm_lines(image: &Image, text_width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(if image.tags.len() > 1 {
-            format!("Remove this image and its {} tags?", image.tags.len())
+            tr!("Remove this image and its {} tags?", image.tags.len())
         } else {
-            "Remove this image?".to_owned()
+            tr!("Remove this image?").to_owned()
         })
         .bold(),
         Line::default(),
     ];
     if image.tags.is_empty() {
-        lines.push(Line::from("<none> (untagged)"));
+        lines.push(Line::from(tr!("<none> (untagged)")));
     }
     for tag in image.tags.iter().take(DIALOG_TAGS) {
         lines.push(Line::from(truncate_left(tag, text_width)));
     }
     if image.tags.len() > DIALOG_TAGS {
-        lines.push(Line::from(format!("and {} more", image.tags.len() - DIALOG_TAGS)).dim());
+        lines.push(Line::from(tr!("and {} more", image.tags.len() - DIALOG_TAGS)).dim());
     }
     lines.extend([
         Line::from(format!(
@@ -163,8 +164,8 @@ pub(super) fn confirm_lines(image: &Image, text_width: usize) -> Vec<Line<'stati
         ))
         .dim(),
         Line::default(),
-        Line::from("Layers shared with other images stay on disk.").dim(),
-        Line::from("To get it back, pull or build it again.").dim(),
+        Line::from(tr!("Layers shared with other images stay on disk.")).dim(),
+        Line::from(tr!("To get it back, pull or build it again.")).dim(),
     ]);
     lines
 }

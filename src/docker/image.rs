@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 
 use super::{Container, inspect, list_containers, run, short_id, unique_lines};
+use crate::i18n::tr;
 
 #[derive(Debug, Clone)]
 pub struct Image {
@@ -42,21 +43,25 @@ impl ImageStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            ImageStatus::InUse => "in use",
-            ImageStatus::Stopped => "stopped",
-            ImageStatus::Unused => "unused",
-            ImageStatus::Dangling => "dangling",
+            ImageStatus::InUse => tr!("in use"),
+            ImageStatus::Stopped => tr!("stopped"),
+            ImageStatus::Unused => tr!("unused"),
+            ImageStatus::Dangling => tr!("dangling"),
         }
     }
 
     pub fn explanation(self) -> &'static str {
         match self {
-            ImageStatus::InUse => "Used by a running container.",
+            ImageStatus::InUse => tr!("Used by a running container."),
             ImageStatus::Stopped => {
-                "Only stopped containers use it: remove them before removing the image."
+                tr!("Only stopped containers use it: remove them before removing the image.")
             }
-            ImageStatus::Unused => "No container uses it: `docker image prune -a` would remove it.",
-            ImageStatus::Dangling => "Untagged and unused: `docker image prune` would remove it.",
+            ImageStatus::Unused => {
+                tr!("No container uses it: `docker image prune -a` would remove it.")
+            }
+            ImageStatus::Dangling => {
+                tr!("Untagged and unused: `docker image prune` would remove it.")
+            }
         }
     }
 }
@@ -100,7 +105,7 @@ impl Image {
     /// containers use it, and removing containers could lose their data.
     pub fn removal_blocker(&self) -> Option<String> {
         (!self.containers.is_empty()).then(|| {
-            format!(
+            tr!(
                 "used by {}; remove those containers first",
                 list_containers(&self.containers)
             )
@@ -140,7 +145,7 @@ pub(super) fn list() -> Result<Vec<Image>, String> {
 pub fn remove_image(id: &str) -> Result<(), String> {
     let current = inspect::<ImageInspect>("image", &[], &[id.to_owned()])?;
     let Some(image) = current.into_iter().next().map(Image::from) else {
-        return Err("the image no longer exists".into());
+        return Err(tr!("the image no longer exists").into());
     };
     let refs = removal_refs(&image);
     let mut args = vec!["image", "rm"];

@@ -4,6 +4,7 @@ mod app;
 mod docker;
 mod extensions;
 mod format;
+mod i18n;
 mod links;
 mod scan;
 mod settings;
@@ -73,14 +74,6 @@ impl Drop for MouseCapture {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let root = cli
-        .path
-        .canonicalize()
-        .with_context(|| format!("cannot open {}", cli.path.display()))?;
-    if !root.is_dir() {
-        bail!("{} is not a directory", root.display());
-    }
-
     // A settings file that cannot be read is reported, not fatal: the
     // defaults are used, and saving from the dialog replaces it.
     let settings_path = settings::default_path();
@@ -89,6 +82,15 @@ fn main() -> Result<()> {
         Some(Err(e)) => (Settings::default(), Some(e)),
         None => (Settings::default(), None),
     };
+    i18n::set_language(settings.language.resolve());
+
+    let root = cli
+        .path
+        .canonicalize()
+        .with_context(|| i18n::tr!("cannot open {}", cli.path.display()))?;
+    if !root.is_dir() {
+        bail!(i18n::tr!("{} is not a directory", root.display()));
+    }
     let mode = if cli.apparent {
         SizeMode::Apparent
     } else {
@@ -99,9 +101,10 @@ fn main() -> Result<()> {
     };
     let mut app = App::start(root, opts, mode, cli.threads, settings, settings_path)?;
     if let (Some(error), Some(path)) = (settings_error, &app.settings_path) {
-        app.disk.status = Some(Status::Error(format!(
-            "Cannot read the settings in {}: {error}; using the defaults",
-            path.display()
+        app.disk.status = Some(Status::Error(i18n::tr!(
+            "Cannot read the settings in {}: {}; using the defaults",
+            path.display(),
+            error
         )));
     }
     ratatui::run(|terminal| {

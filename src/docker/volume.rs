@@ -2,6 +2,7 @@
 //! that measures them.
 
 use super::{Container, Row, field, list_containers, parse_human_size, run, short_id};
+use crate::i18n::tr;
 
 #[derive(Debug, Clone, Default)]
 pub struct Volume {
@@ -37,9 +38,9 @@ impl VolumeStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            VolumeStatus::InUse => "in use",
-            VolumeStatus::Stopped => "stopped",
-            VolumeStatus::Unused => "unused",
+            VolumeStatus::InUse => tr!("in use"),
+            VolumeStatus::Stopped => tr!("stopped"),
+            VolumeStatus::Unused => tr!("unused"),
         }
     }
 }
@@ -64,7 +65,7 @@ impl Volume {
     /// any container mounts it, even a stopped one.
     pub fn removal_blocker(&self) -> Option<String> {
         (!self.containers.is_empty()).then(|| {
-            format!(
+            tr!(
                 "mounted by {}; remove those containers first",
                 list_containers(&self.containers)
             )
@@ -83,15 +84,15 @@ impl Volume {
 
     pub fn explanation(&self) -> &'static str {
         match (self.status(), self.is_anonymous()) {
-            (VolumeStatus::InUse, _) => "Mounted by a running container.",
+            (VolumeStatus::InUse, _) => tr!("Mounted by a running container."),
             (VolumeStatus::Stopped, _) => {
-                "Only stopped containers mount it; removing them does not remove the volume."
+                tr!("Only stopped containers mount it; removing them does not remove the volume.")
             }
             (VolumeStatus::Unused, true) => {
-                "Anonymous and unused: `docker volume prune` would remove it."
+                tr!("Anonymous and unused: `docker volume prune` would remove it.")
             }
             (VolumeStatus::Unused, false) => {
-                "Named and unused: `docker volume prune --all` would remove it."
+                tr!("Named and unused: `docker volume prune --all` would remove it.")
             }
         }
     }

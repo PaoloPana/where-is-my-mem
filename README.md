@@ -273,6 +273,7 @@ An open dialog takes every key; other keys do nothing. So `d`, `p` or `c` follow
 |---------------|--------------------------------------------|-----------------------------------------------------------------------------|
 | Size mode     | disk usage (default), apparent size        | What the disk tab measures and sorts by; `a` still toggles it for a while   |
 | Delete with d | move to the trash (default), delete permanently | What `d` does in the disk tab; deleted entries cannot be restored      |
+| Language      | system (default), English, Italiano        | Language of the interface; *system* follows the system's language           |
 
 - The dialog opens with the size mode shown on screen, so after `a` a Save keeps that mode
   for the next start too. `--apparent` overrides the saved mode for one run.
@@ -280,6 +281,10 @@ An open dialog takes every key; other keys do nothing. So `d`, `p` or `c` follow
   that it cannot be undone. Folders are deleted with everything in them; links are removed,
   never followed. If a folder can only be deleted in part, the footer says so: rescan it
   (`r`) to see what is left.
+- The interface is in English and Italian. With *system*, the language is taken from the
+  system's preferred languages (`LC_ALL`, `LC_MESSAGES` or `LANG` on Linux, the language
+  settings on macOS and Windows); a language that is not translated falls back to English.
+  Numbers follow the language too: `1,5 GiB` and `1.234` in Italian.
 - The settings are kept in `where-is-my-mem/config.toml` in the configuration folder:
   `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS,
   `%APPDATA%` on Windows. The dialog shows the path. It is a small TOML file:
@@ -287,6 +292,7 @@ An open dialog takes every key; other keys do nothing. So `d`, `p` or `c` follow
   ```toml
   size-mode = "apparent"   # or "disk"
   delete = "trash"         # or "permanent"
+  language = "system"      # or "english", "italian"
   ```
 
   Missing settings take their defaults. If the file cannot be read, the footer says so at
@@ -428,6 +434,14 @@ stopped containers, **3.** all volumes no container uses.
 
 How the code is organised and why: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+**Translations:** texts shown in the interface are written in English inside `tr!("…")`
+(or `tr_key!("…")` in constants, translated where they are shown), with `{}` placeholders
+in place of `format!` arguments. Each language has a catalog in `src/i18n/` that maps the
+English text to its translation; a translation may reorder placeholders with `{0}`, `{1}`.
+A test fails when a text has no Italian translation, when a translation is no longer used
+or when its placeholders do not match, so a new text needs its Italian entry in
+`src/i18n/italian.rs`. The command-line help (`--help`) stays in English.
+
 ```bash
 cargo test
 cargo clippy --all-targets
@@ -475,6 +489,7 @@ cargo fmt --check
 - [x] Settings dialog (size mode, move to the trash or delete directly, …), saved locally
 - [x] Standard actions on the F1–F12 keys
 - [x] Help dialog on F1 listing the actions (move, remove, …)
+- [x] Interface in the system's language (English, Italian), selectable in the settings
 - [ ] Docker tab as a plugin, so that more plugins can be installed later
 - [ ] Trash view: empty the trash, permanently delete or restore selected files
 - [ ] Other actions on the selection: open in file manager, copy path

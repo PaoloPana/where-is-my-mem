@@ -1,6 +1,7 @@
 //! The function keys, with the meanings file managers such as Midnight
 //! Commander give them, as shortcuts for the app's own keys.
 
+use crate::i18n::tr_key;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 /// What a function key does.
@@ -30,32 +31,32 @@ pub const FUNCTION_KEYS: [FunctionKey; 6] = [
     FunctionKey {
         number: 1,
         action: FunctionAction::Help,
-        label: "help",
+        label: tr_key!("help"),
     },
     FunctionKey {
         number: 3,
         action: FunctionAction::Same(KeyCode::Enter),
-        label: "open the selected folder",
+        label: tr_key!("open the selected folder"),
     },
     FunctionKey {
         number: 5,
         action: FunctionAction::Same(KeyCode::Char('r')),
-        label: "rescan; in Docker, refresh",
+        label: tr_key!("rescan; in Docker, refresh"),
     },
     FunctionKey {
         number: 8,
         action: FunctionAction::Same(KeyCode::Char('d')),
-        label: "trash or delete; in Docker, remove",
+        label: tr_key!("trash or delete; in Docker, remove"),
     },
     FunctionKey {
         number: 9,
         action: FunctionAction::Settings,
-        label: "settings",
+        label: tr_key!("settings"),
     },
     FunctionKey {
         number: 10,
         action: FunctionAction::Quit,
-        label: "quit",
+        label: tr_key!("quit"),
     },
 ];
 

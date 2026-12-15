@@ -11,17 +11,18 @@ use super::{
     render_list, right, status_span, unix_now,
 };
 use crate::app::DockerTab;
-use crate::docker::{Container, Mount, is_anonymous_name, parse_rfc3339, short_id};
+use crate::docker::{Container, Mount, is_anonymous_name, parse_rfc3339, short_id, state_label};
 use crate::format::{human_count, human_duration, human_size_decimal};
+use crate::i18n::{tr, tr_key};
 use crate::ui::truncate_left;
 
 const COLUMNS: [Column; 6] = [
-    column("Container", Constraint::Fill(1)),
-    column("Image", Constraint::Fill(1)),
-    column("State", Constraint::Length(13)),
-    column("Since", Constraint::Length(24)),
-    right("Size", Constraint::Length(10)),
-    right("Volumes", Constraint::Length(8)),
+    column(tr_key!("Container"), Constraint::Fill(1)),
+    column(tr_key!("Image"), Constraint::Fill(1)),
+    column(tr_key!("State"), Constraint::Length(13)),
+    column(tr_key!("Since"), Constraint::Length(24)),
+    right(tr_key!("Size"), Constraint::Length(10)),
+    right(tr_key!("Volumes"), Constraint::Length(8)),
 ];
 
 fn color(state: &str) -> Color {
@@ -44,8 +45,8 @@ pub(super) fn render(
     let containers = tab.snapshot.as_ref().map_or(&[][..], |s| &s.containers);
     let running = containers.iter().filter(|c| c.is_active()).count();
     let counts = [
-        ("running", running, Color::Green),
-        ("stopped", containers.len() - running, Color::Yellow),
+        (tr!("running"), running, Color::Green),
+        (tr!("stopped"), containers.len() - running, Color::Yellow),
     ];
     let now = unix_now();
     let marked = tab.containers.marked.clone();
@@ -57,7 +58,7 @@ pub(super) fn render(
         Listing {
             columns: &COLUMNS,
             len: containers.len(),
-            empty: Line::from("No containers.").dim(),
+            empty: Line::from(tr!("No containers.")).dim(),
         },
         |range| {
             containers[range]
@@ -70,7 +71,10 @@ pub(super) fn render(
                             marked.contains(&container.id),
                         )),
                         Cell::from(container.image.clone()),
-                        Cell::from(status_span(&container.state, color(&container.state))),
+                        Cell::from(status_span(
+                            state_label(&container.state),
+                            color(&container.state),
+                        )),
                         Cell::from(since(container, now)),
                         Cell::from(
                             Line::from(human_size_decimal(container.size_rw)).right_aligned(),
@@ -101,27 +105,27 @@ fn since(container: &Container, now: i64) -> String {
     let seconds = |time: &Option<String>| time.as_deref().and_then(parse_rfc3339).map(|t| now - t);
     match container.state.as_str() {
         "running" => match seconds(&container.started) {
-            Some(s) => format!("up {}", human_duration(s)),
-            None => "up".to_owned(),
+            Some(s) => tr!("up {}", human_duration(s)),
+            None => tr!("up").to_owned(),
         },
         "exited" => match seconds(&container.finished) {
-            Some(_) => format!(
+            Some(_) => tr!(
                 "exited ({}) {}",
                 container.exit_code,
                 age(container.finished.as_deref(), now)
             ),
-            None => format!("exited ({})", container.exit_code),
+            None => tr!("exited ({})", container.exit_code),
         },
-        "created" => format!("created {}", age(container.created.as_deref(), now)),
-        other => other.to_owned(),
+        "created" => tr!("created {}", age(container.created.as_deref(), now)),
+        other => state_label(other).to_owned(),
     }
 }
 
 fn detail_lines(container: &Container) -> Vec<Line<'static>> {
     let explanation = if container.is_active() {
-        "Running: its writable layer and volumes are in use."
+        tr!("Running: its writable layer and volumes are in use.")
     } else {
-        "Stopped: `docker container prune` would remove it; its volumes stay."
+        tr!("Stopped: `docker container prune` would remove it; its volumes stay.")
     };
     let image = if container.image_id.is_empty() {
         container.image.clone()
@@ -130,48 +134,49 @@ fn detail_lines(container: &Container) -> Vec<Line<'static>> {
     };
     let mut times = Vec::new();
     for (label, time) in [
-        ("created", &container.created),
-        ("started", &container.started),
-        ("finished", &container.finished),
+        (tr_key!("created {}"), &container.created),
+        (tr_key!("started {}"), &container.started),
+        (tr_key!("finished {}"), &container.finished),
     ] {
         if let Some(time) = time {
-            times.push(format!("{label} {}", display_date(time)));
+            times.push(crate::i18n::fill(
+                crate::i18n::translate(label),
+                &[&display_date(time)],
+            ));
         }
     }
     let mounts = if container.mounts.is_empty() {
-        Span::raw("none").dim()
+        Span::raw(tr!("none")).dim()
     } else {
         let list: Vec<String> = container.mounts.iter().map(mount_label).collect();
         Span::raw(list.join(", "))
     };
 
     vec![
-        field(
-            "Status",
+        field(tr!("Status"),
             vec![
-                status_span(&container.state, color(&container.state)).bold(),
+                status_span(state_label(&container.state), color(&container.state)).bold(),
                 Span::raw(match container.state.as_str() {
-                    "exited" => format!(" (exit code {})", container.exit_code),
+                    "exited" => tr!(" (exit code {})", container.exit_code),
                     _ => String::new(),
                 }),
                 Span::raw(format!("  {explanation}")),
                 Span::raw(if container.removal_blocker().is_none() {
-                    "  Press d to remove it."
+                    tr!("  Press d to remove it.")
                 } else {
                     ""
                 })
                 .dim(),
             ],
         ),
-        field("Name", vec![Span::raw(container.name.clone())]),
-        field("ID", vec![Span::raw(container.id.clone())]),
-        field("Image", vec![Span::raw(image)]),
-        field("Time", vec![Span::raw(times.join(" · "))]),
-        field(
-            "Size",
+        field(tr!("Name"), vec![Span::raw(container.name.clone())]),
+        field(tr!("ID"), vec![Span::raw(container.id.clone())]),
+        field(tr!("Image"), vec![Span::raw(image)]),
+        field(tr!("Time"), vec![Span::raw(times.join(" · "))]),
+        field(tr!("Size"),
             vec![
                 Span::raw(human_size_decimal(container.size_rw)).bold(),
-                Span::raw(format!(
+                Span::raw(tr!(
                     " ({} bytes) in its writable layer · {} with the image",
                     human_count(container.size_rw),
                     human_size_decimal(container.size_root_fs)
@@ -179,11 +184,11 @@ fn detail_lines(container: &Container) -> Vec<Line<'static>> {
                 .dim(),
             ],
         ),
-        field("Mounts", vec![mounts]),
+        field(tr!("Mounts"), vec![mounts]),
         Line::default(),
-        Line::from(
-            "The writable layer holds the files the container added or changed; volumes are listed apart.",
-        )
+        Line::from(tr!(
+            "The writable layer holds the files the container added or changed; volumes are listed apart."
+        ))
         .dim(),
     ]
 }
@@ -191,31 +196,31 @@ fn detail_lines(container: &Container) -> Vec<Line<'static>> {
 /// The removal confirmation.
 pub(super) fn confirm_lines(container: &Container, text_width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
-        Line::from("Remove this container?").bold(),
+        Line::from(tr!("Remove this container?")).bold(),
         Line::default(),
         Line::from(truncate_left(&container.name, text_width)),
-        Line::from(format!(
+        Line::from(tr!(
             "{} · {} · {} in its writable layer",
             container.image,
-            container.state,
+            state_label(&container.state),
             human_size_decimal(container.size_rw)
         ))
         .dim(),
         Line::default(),
-        Line::from("The files it added or changed are deleted with it.").dim(),
+        Line::from(tr!("The files it added or changed are deleted with it.")).dim(),
     ];
     let volumes: Vec<String> = container
         .volumes()
         .map(|name| {
             if is_anonymous_name(name) {
-                format!("{} (anonymous)", short_id(name))
+                tr!("{} (anonymous)", short_id(name))
             } else {
                 name.to_owned()
             }
         })
         .collect();
     if !volumes.is_empty() {
-        lines.push(Line::from(format!("Its volumes stay: {}.", volumes.join(", "))).dim());
+        lines.push(Line::from(tr!("Its volumes stay: {}.", volumes.join(", "))).dim());
     }
     lines
 }

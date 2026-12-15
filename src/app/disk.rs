@@ -27,6 +27,7 @@ use super::mouse::{ClickTracker, WHEEL_STEP, row_at};
 use super::scanning::{Received, ScanJob, ScanState};
 use crate::extensions::ExtensionTable;
 use crate::format::human_size;
+use crate::i18n::tr;
 use crate::scan::ScanOptions;
 use crate::settings::DeleteMethod;
 use crate::tree::{NodeId, SizeMode, Tree};
@@ -481,21 +482,23 @@ impl Browser {
     /// partial sizes, and the scanner may still be reading the folders that
     /// would go.
     fn ask_trash(&mut self) {
-        let running = if self.is_scanning() {
-            Some("scan")
-        } else if self.is_rescanning() {
-            Some("rescan")
-        } else {
-            None
+        let refusal = match (self.is_scanning(), self.is_rescanning(), self.delete) {
+            (true, _, DeleteMethod::Trash) => Some(tr!(
+                "Wait for the scan to finish to move entries to the trash: sizes are still partial"
+            )),
+            (true, _, DeleteMethod::Permanent) => Some(tr!(
+                "Wait for the scan to finish to delete entries: sizes are still partial"
+            )),
+            (false, true, DeleteMethod::Trash) => Some(tr!(
+                "Wait for the rescan to finish to move entries to the trash: sizes are still partial"
+            )),
+            (false, true, DeleteMethod::Permanent) => Some(tr!(
+                "Wait for the rescan to finish to delete entries: sizes are still partial"
+            )),
+            (false, false, _) => None,
         };
-        if let Some(running) = running {
-            let what = match self.delete {
-                DeleteMethod::Trash => "move entries to the trash",
-                DeleteMethod::Permanent => "delete entries",
-            };
-            self.status = Some(Status::Error(format!(
-                "Wait for the {running} to finish to {what}: sizes are still partial"
-            )));
+        if let Some(refusal) = refusal {
+            self.status = Some(Status::Error(refusal.to_owned()));
             return;
         }
         let items = if self.marked.is_empty() {
@@ -566,7 +569,7 @@ impl Browser {
                     rx,
                 }));
             }
-            Err(e) => self.status = Some(Status::Error(format!("Cannot start: {e}"))),
+            Err(e) => self.status = Some(Status::Error(tr!("Cannot start: {}", e))),
         }
     }
 
@@ -577,7 +580,7 @@ impl Browser {
                 Ok(results) => results,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
-                    vec![Err("the operation stopped unexpectedly".to_owned()); job.items.len()]
+                    vec![Err(tr!("the operation stopped unexpectedly").to_owned()); job.items.len()]
                 }
             },
             _ => return,
@@ -661,7 +664,7 @@ fn delete_permanently(path: &Path) -> Result<(), String> {
     result.map_err(|e| {
         if path.exists() && path.is_dir() {
             // Part of the folder may be gone already; its sizes are stale.
-            format!("{e} (part of it may be deleted: rescan with r)")
+            tr!("{} (part of it may be deleted: rescan with r)", e)
         } else {
             e.to_string()
         }
@@ -676,39 +679,34 @@ fn trash_summary(
     method: DeleteMethod,
 ) -> Status {
     let size = human_size(freed);
-    let (done_verb, done_rest, fail_verb) = match method {
-        DeleteMethod::Trash => ("Moved", " to the trash", "move"),
-        DeleteMethod::Permanent => ("Deleted", "", "delete"),
-    };
+    let trash = method == DeleteMethod::Trash;
     let done = match moved {
         [] => None,
-        [one] => Some(format!(
-            "{done_verb} {}{done_rest} ({size})",
-            file_name(one)
-        )),
-        many => Some(format!(
-            "{done_verb} {} items{done_rest} ({size})",
-            many.len()
-        )),
+        [one] if trash => Some(tr!("Moved {} to the trash ({})", file_name(one), size)),
+        [one] => Some(tr!("Deleted {} ({})", file_name(one), size)),
+        many if trash => Some(tr!("Moved {} items to the trash ({})", many.len(), size)),
+        many => Some(tr!("Deleted {} items ({})", many.len(), size)),
     };
     match (done, failures) {
         (Some(done), []) => Status::Info(done),
-        (None, [(path, e)]) => Status::Error(format!(
-            "Could not {fail_verb} {}{done_rest}: {e}",
-            file_name(path)
+        (None, [(path, e)]) if trash => Status::Error(tr!(
+            "Could not move {} to the trash: {}",
+            file_name(path),
+            e
         )),
+        (None, [(path, e)]) => Status::Error(tr!("Could not delete {}: {}", file_name(path), e)),
         (done, [(path, e), rest @ ..]) => {
             let failed = if rest.is_empty() {
-                "1 failed".to_owned()
+                tr!("1 failed").to_owned()
             } else {
-                format!("{} failed, first", rest.len() + 1)
+                tr!("{} failed, first", rest.len() + 1)
             };
             let prefix = done.map_or_else(String::new, |d| format!("{d}; "));
             Status::Error(format!("{prefix}{failed}: {}: {e}", file_name(path)))
         }
         (None, []) => Status::Info(match method {
-            DeleteMethod::Trash => "Nothing was moved".to_owned(),
-            DeleteMethod::Permanent => "Nothing was deleted".to_owned(),
+            DeleteMethod::Trash => tr!("Nothing was moved").to_owned(),
+            DeleteMethod::Permanent => tr!("Nothing was deleted").to_owned(),
         }),
     }
 }
@@ -727,8 +725,8 @@ fn describe_trash_error(error: &trash::Error) -> String {
         trash::Error::Os { description, .. } | trash::Error::Unknown { description } => {
             description.clone()
         }
-        trash::Error::TargetedRoot => "a filesystem root cannot be moved to the trash".into(),
-        trash::Error::CouldNotAccess { target } => format!("cannot access {target}"),
+        trash::Error::TargetedRoot => tr!("a filesystem root cannot be moved to the trash").into(),
+        trash::Error::CouldNotAccess { target } => tr!("cannot access {}", target),
         other => format!("{other:?}"),
     }
 }

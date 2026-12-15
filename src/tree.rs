@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::tr;
 use crate::links::HardLinks;
 use crate::scan::{Entry, EntryKind, HardLink, LinkKey};
 
@@ -56,8 +57,8 @@ impl SizeMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            SizeMode::Disk => "disk usage",
-            SizeMode::Apparent => "apparent size",
+            SizeMode::Disk => tr!("disk usage"),
+            SizeMode::Apparent => tr!("apparent size"),
         }
     }
 }

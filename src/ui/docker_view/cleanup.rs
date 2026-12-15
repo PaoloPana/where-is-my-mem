@@ -6,7 +6,8 @@ use ratatui::text::{Line, Span};
 use super::size_text;
 use crate::app::{CleanupDialog, CleanupJob};
 use crate::docker::{CleanupOption, Selection};
-use crate::ui::{key_hint, spinner};
+use crate::i18n::tr;
+use crate::ui::{key_hint, pad_right, spinner};
 
 /// Width of the option labels, so the counts line up.
 const LABEL_WIDTH: usize = 32;
@@ -20,20 +21,23 @@ pub(super) fn dialog_lines(
     dialog: &CleanupDialog,
     counts: [(usize, u64); 3],
 ) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from("Choose what to remove:").bold(), Line::default()];
+    let mut lines = vec![
+        Line::from(tr!("Choose what to remove:")).bold(),
+        Line::default(),
+    ];
     for (index, (option, (count, size))) in CleanupOption::ALL.into_iter().zip(counts).enumerate() {
         let ticked = dialog.selection.get(option);
         let what = if count == 0 {
-            Span::raw("nothing").dim()
+            Span::raw(tr!("nothing")).dim()
         } else {
             Span::raw(format!("{count} · {}", size_text(Some(size))))
         };
         let line = Line::from(vec![
             Span::raw(format!(
-                " [{}] {}  {:<LABEL_WIDTH$}",
+                " [{}] {}  {}",
                 if ticked { "x" } else { " " },
                 index + 1,
-                option.label()
+                pad_right(option.label(), LABEL_WIDTH)
             )),
             what,
             Span::raw(" "),
@@ -53,11 +57,11 @@ pub(super) fn dialog_lines(
         Line::default(),
         Line::from(vec![
             key_hint("↑↓"),
-            Span::raw(" option  "),
+            Span::raw(tr!(" option  ")),
             key_hint("space"),
-            Span::raw(" tick  "),
+            Span::raw(tr!(" tick  ")),
             key_hint("esc"),
-            Span::raw(" cancel"),
+            Span::raw(tr!(" cancel")),
         ]),
     ]);
     lines
@@ -67,27 +71,32 @@ pub(super) fn dialog_lines(
 fn notes(selection: Selection) -> Vec<Line<'static>> {
     let mut notes = Vec::new();
     if selection.containers {
-        notes.push(Line::from("Counts include what removing the stopped containers frees.").dim());
+        notes.push(
+            Line::from(tr!(
+                "Counts include what removing the stopped containers frees."
+            ))
+            .dim(),
+        );
     }
     if selection.images {
-        notes.push(Line::from("Image sizes include layers shared with other images.").dim());
+        notes.push(Line::from(tr!("Image sizes include layers shared with other images.")).dim());
     }
     if selection.volumes {
         notes.push(
-            Line::from("The volumes' data is deleted for good.")
+            Line::from(tr!("The volumes' data is deleted for good."))
                 .red()
                 .bold(),
         );
     }
     if notes.is_empty() {
-        notes.push(Line::from("Nothing is ticked yet.").dim());
+        notes.push(Line::from(tr!("Nothing is ticked yet.")).dim());
     }
     notes
 }
 
 pub(super) fn progress_lines(job: &CleanupJob) -> Vec<Line<'static>> {
     vec![
-        Line::from(format!(
+        Line::from(tr!(
             "{} {}… {} of {}",
             spinner(job.started.elapsed()),
             job.action,
@@ -96,7 +105,10 @@ pub(super) fn progress_lines(job: &CleanupJob) -> Vec<Line<'static>> {
         ))
         .bold(),
         Line::default(),
-        Line::from("Docker refuses whatever got used again meanwhile; the rest goes on.").dim(),
+        Line::from(tr!(
+            "Docker refuses whatever got used again meanwhile; the rest goes on."
+        ))
+        .dim(),
     ]
 }
 

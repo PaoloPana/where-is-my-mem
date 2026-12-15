@@ -1,4 +1,16 @@
-//! Human-readable formatting helpers.
+//! Human-readable formatting helpers, in the language in use.
+
+use crate::i18n::{self, plural, tr, tr_key};
+
+/// `value` with `digits` decimals and the decimal separator of the
+/// language in use: `1.5` or `1,5`.
+pub fn decimal(value: f64, digits: usize) -> String {
+    let text = format!("{value:.digits$}");
+    match i18n::language().decimal_separator() {
+        '.' => text,
+        separator => text.replace('.', &separator.to_string()),
+    }
+}
 
 /// Formats a byte count with binary units (KiB, MiB, ...).
 pub fn human_size(bytes: u64) -> String {
@@ -12,7 +24,7 @@ pub fn human_size(bytes: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    format!("{} {}", decimal(value, 1), UNITS[unit])
 }
 
 /// Formats a byte count with decimal units (kB, MB, GB, ...), the way the
@@ -28,15 +40,15 @@ pub fn human_size_decimal(bytes: u64) -> String {
         value /= 1000.0;
         unit += 1;
     }
-    format!("{value:.1} {}", UNITS[unit])
+    format!("{} {}", decimal(value, 1), UNITS[unit])
 }
 
 /// Describes an age in seconds the way people say it: "3 weeks ago".
 pub fn human_age(seconds: i64) -> String {
     if seconds < 60 {
-        "just now".to_owned()
+        tr!("just now").to_owned()
     } else {
-        format!("{} ago", human_duration(seconds))
+        tr!("{} ago", human_duration(seconds))
     }
 }
 
@@ -48,26 +60,27 @@ pub fn human_duration(seconds: i64) -> String {
     const WEEK: i64 = 7 * DAY;
     const MONTH: i64 = 30 * DAY;
     const YEAR: i64 = 365 * DAY;
-    let (count, unit) = match seconds.max(0) {
-        s if s < MINUTE => (s, "second"),
-        s if s < HOUR => (s / MINUTE, "minute"),
-        s if s < DAY => (s / HOUR, "hour"),
-        s if s < 2 * WEEK => (s / DAY, "day"),
-        s if s < 2 * MONTH => (s / WEEK, "week"),
-        s if s < YEAR => (s / MONTH, "month"),
-        s => (s / YEAR, "year"),
+    let (count, one, many) = match seconds.max(0) {
+        s if s < MINUTE => (s, tr_key!("{} second"), tr_key!("{} seconds")),
+        s if s < HOUR => (s / MINUTE, tr_key!("{} minute"), tr_key!("{} minutes")),
+        s if s < DAY => (s / HOUR, tr_key!("{} hour"), tr_key!("{} hours")),
+        s if s < 2 * WEEK => (s / DAY, tr_key!("{} day"), tr_key!("{} days")),
+        s if s < 2 * MONTH => (s / WEEK, tr_key!("{} week"), tr_key!("{} weeks")),
+        s if s < YEAR => (s / MONTH, tr_key!("{} month"), tr_key!("{} months")),
+        s => (s / YEAR, tr_key!("{} year"), tr_key!("{} years")),
     };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural}")
+    plural(count as u64, one, many)
 }
 
-/// Formats an integer with thousands separators: `1234567` -> `1,234,567`.
+/// Formats an integer with thousands separators: `1234567` -> `1,234,567`
+/// (`1.234.567` in Italian).
 pub fn human_count(n: u64) -> String {
+    let separator = i18n::language().thousands_separator();
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
         if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
+            out.push(separator);
         }
         out.push(ch);
     }
@@ -132,6 +145,16 @@ mod tests {
         assert_eq!(human_duration(45), "45 seconds");
         assert_eq!(human_duration(2 * 3600 + 5), "2 hours");
         assert_eq!(human_duration(21 * 86_400), "3 weeks");
+    }
+
+    #[test]
+    fn italian_numbers_and_ages() {
+        i18n::set_language(i18n::Language::Italian);
+        assert_eq!(human_size(1536), "1,5 KiB");
+        assert_eq!(human_count(1234567), "1.234.567");
+        assert_eq!(human_age(60), "1 minuto fa");
+        assert_eq!(human_age(21 * 86_400), "3 settimane fa");
+        assert_eq!(human_duration(2 * 3600 + 5), "2 ore");
     }
 
     #[test]

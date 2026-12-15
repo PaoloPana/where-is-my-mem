@@ -13,6 +13,7 @@ use ratatui::layout::{Position, Rect};
 
 use super::dialog::{Answer, Question};
 use crate::docker::{CleanupOption, CleanupPlan, CleanupReport, Selection, run_cleanup};
+use crate::i18n::tr;
 
 /// The options as ticked, with a cursor on one of them. Nothing is ticked
 /// at first: what to remove must be chosen.
@@ -133,7 +134,9 @@ impl CleanupJob {
         match self.rx.try_recv() {
             Ok(report) => Some(Ok(report)),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("the cleanup stopped unexpectedly".into())),
+            Err(TryRecvError::Disconnected) => {
+                Some(Err(tr!("the cleanup stopped unexpectedly").into()))
+            }
         }
     }
 }

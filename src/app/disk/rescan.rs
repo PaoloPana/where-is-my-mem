@@ -15,7 +15,8 @@ use anyhow::Result;
 use super::super::Status;
 use super::super::scanning::{Received, ScanJob};
 use super::{Browser, file_name};
-use crate::format::human_size;
+use crate::format::{decimal, human_size};
+use crate::i18n::tr;
 use crate::scan::{LinkKey, Scanner};
 use crate::tree::{NodeId, SizeMode, Tree};
 
@@ -74,12 +75,13 @@ impl Browser {
     pub(super) fn start_rescan(&mut self, target: NodeId) {
         if self.is_scanning() {
             self.status = Some(Status::Error(
-                "Wait for the scan to finish to rescan: it is still reading folders".to_owned(),
+                tr!("Wait for the scan to finish to rescan: it is still reading folders")
+                    .to_owned(),
             ));
             return;
         }
         if let Some(rescan) = &self.rescan {
-            self.status = Some(Status::Error(format!(
+            self.status = Some(Status::Error(tr!(
                 "Already rescanning {}: wait for it to finish",
                 rescan.name
             )));
@@ -98,7 +100,7 @@ impl Browser {
         let mut job = match ScanJob::spawn(scanner, &self.tree, folder, self.threads) {
             Ok(job) => job,
             Err(e) => {
-                self.status = Some(Status::Error(format!("Cannot rescan: {e:#}")));
+                self.status = Some(Status::Error(tr!("Cannot rescan: {}", format!("{e:#}"))));
                 return;
             }
         };
@@ -117,7 +119,7 @@ impl Browser {
         self.show_growth();
         self.status = gone
             .as_ref()
-            .map(|gone| Status::Info(format!("{gone} no longer exists: rescanning {name}")));
+            .map(|gone| Status::Info(tr!("{} no longer exists: rescanning {}", gone, name)));
         self.rescan = Some(Rescan {
             job,
             folder,
@@ -137,12 +139,12 @@ impl Browser {
             let path = self.tree.path(folder);
             let reason = match Scanner::new(&path, self.opts.clone()) {
                 Ok(scanner) if scanner.is_dir() => return Ok((folder, scanner)),
-                Ok(_) => "it is no longer a folder".to_owned(),
+                Ok(_) => tr!("it is no longer a folder").to_owned(),
                 Err(e) => e.to_string(),
             };
             match self.tree.node(folder).parent {
                 Some(parent) => folder = parent,
-                None => return Err(format!("Cannot rescan {}: {reason}", path.display())),
+                None => return Err(tr!("Cannot rescan {}: {}", path.display(), reason)),
             }
         }
     }
@@ -293,23 +295,25 @@ fn rescan_summary(
     };
     let (before, after) = (size(rescan.before), size(after));
     let change = if before == after {
-        "unchanged".to_owned()
+        tr!("unchanged").to_owned()
     } else {
-        format!("was {}", human_size(before))
+        tr!("was {}", human_size(before))
     };
     let what = match &rescan.gone {
-        Some(gone) => format!("{gone} no longer exists; rescanned {}", rescan.name),
-        None => format!("Rescanned {}", rescan.name),
+        Some(gone) => tr!("{} no longer exists; rescanned {}", gone, rescan.name),
+        None => tr!("Rescanned {}", rescan.name),
     };
-    let text = format!(
-        "{what} in {:.1}s: {} ({change})",
-        time.as_secs_f64(),
+    let text = tr!(
+        "{} in {}s: {} ({})",
+        what,
+        decimal(time.as_secs_f64(), 1),
         human_size(after),
+        change
     );
     match errors {
         0 => Status::Info(text),
-        1 => Status::Error(format!("{text} · 1 entry could not be read")),
-        n => Status::Error(format!("{text} · {n} entries could not be read")),
+        1 => Status::Error(tr!("{} · 1 entry could not be read", text)),
+        n => Status::Error(tr!("{} · {} entries could not be read", text, n)),
     }
 }
 

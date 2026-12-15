@@ -33,7 +33,8 @@ use crate::app::{
     Answer, App, Browser, Overlay, Question, ScanJob, ScanState, Status, Tab, TrashItem,
 };
 use crate::extensions::OTHER_COLOR;
-use crate::format::{human_count, human_size, percent};
+use crate::format::{decimal, human_count, human_size, percent};
+use crate::i18n::tr;
 use crate::scan::EntryKind;
 use crate::settings::DeleteMethod;
 use crate::tree::NodeId;
@@ -76,7 +77,7 @@ fn tab_bar(app: &App) -> (Line<'static>, Vec<Option<Tab>>) {
     if app.docker.is_some() {
         spans.push(Span::raw(" "));
         targets.push(None);
-        for (tab, label) in [(Tab::Disk, " 1 Disk "), (Tab::Docker, " 2 Docker ")] {
+        for (tab, label) in [(Tab::Disk, tr!(" 1 Disk ")), (Tab::Docker, " 2 Docker ")] {
             spans.push(if tab == app.tab {
                 Span::styled(label, Style::new().fg(Color::Black).bg(Color::Cyan).bold())
             } else {
@@ -138,7 +139,7 @@ fn render_header(frame: &mut Frame, area: Rect, browser: &mut Browser) {
 
     let node = browser.tree.node(browser.current);
     spans.push(
-        Span::raw(format!(
+        Span::raw(tr!(
             " · {} · {} files · {}",
             human_size(node.size(browser.mode)),
             human_count(node.files),
@@ -182,14 +183,14 @@ fn path_crumbs(browser: &Browser) -> Vec<(String, NodeId)> {
 fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let total = browser.tree.node(browser.current).size(browser.mode);
     let count = browser.entries().len();
-    let mut title = vec![Span::raw(" Folder ")];
+    let mut title = vec![Span::raw(tr!(" Folder "))];
     if !browser.marked.is_empty() {
-        title.push(Span::raw(format!("· {} marked ", browser.marked.len())));
+        title.push(Span::raw(tr!("· {} marked ", browser.marked.len())));
     }
     if browser.is_scanning() {
-        title.push(Span::raw("· scanning, sizes so far ").yellow());
+        title.push(Span::raw(tr!("· scanning, sizes so far ")).yellow());
     } else if browser.is_rescanning() {
-        title.push(Span::raw("· rescanning, sizes so far ").yellow());
+        title.push(Span::raw(tr!("· rescanning, sizes so far ")).yellow());
     }
     let block = Block::bordered().title(Line::from(title)).title_bottom(
         Line::from(format!(" {}/{} ", (browser.selected + 1).min(count), count)).right_aligned(),
@@ -248,16 +249,20 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
         Row::new(vec![
             Cell::from(Line::from(vec![marker, label])),
             Cell::from(Line::from(human_size(size)).right_aligned()),
-            Cell::from(format!("{} {share:5.1}%", bar(share / 100.0, 10))),
+            Cell::from(format!(
+                "{} {:>5}%",
+                bar(share / 100.0, 10),
+                decimal(share, 1)
+            )),
             Cell::from(Line::from(human_count(node.files)).right_aligned()),
         ])
     });
 
     let header = Row::new(vec![
-        Cell::from("Name"),
-        Cell::from(Line::from("Size").right_aligned()),
-        Cell::from("Share"),
-        Cell::from(Line::from("Files").right_aligned()),
+        Cell::from(tr!("Name")),
+        Cell::from(Line::from(tr!("Size")).right_aligned()),
+        Cell::from(tr!("Share")),
+        Cell::from(Line::from(tr!("Files")).right_aligned()),
     ])
     .bold()
     .underlined();
@@ -286,7 +291,7 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
             .is_some_and(|rescan| browser.tree.is_within(browser.current, rescan.folder));
     if count == 0 && filling {
         frame.render_widget(
-            Line::from("Nothing found here yet: still scanning").dim(),
+            Line::from(tr!("Nothing found here yet: still scanning")).dim(),
             row_area,
         );
     }
@@ -297,11 +302,11 @@ fn render_entries(frame: &mut Frame, area: Rect, browser: &mut Browser) {
 /// and it scrolls to keep that row in view.
 fn render_extensions(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let root_total = browser.tree.node(browser.tree.root()).size(browser.mode);
-    let mut block = Block::bordered().title(" Extensions ");
+    let mut block = Block::bordered().title(tr!(" Extensions "));
     if browser.extensions_focused {
         block = block
             .border_style(Style::new().fg(Color::Cyan))
-            .title(Line::from(" ↑↓ highlight · enter back ").right_aligned());
+            .title(Line::from(tr!(" ↑↓ highlight · enter back ")).right_aligned());
     }
     let row_area = rows_below_header(block.inner(area));
     browser.hitboxes.extensions = row_area;
@@ -329,7 +334,8 @@ fn render_extensions(frame: &mut Frame, area: Rect, browser: &mut Browser) {
                 Cell::from(stat.label().to_owned()),
                 Cell::from(Line::from(human_size(size)).right_aligned()),
                 Cell::from(
-                    Line::from(format!("{:.1}%", percent(size, root_total))).right_aligned(),
+                    Line::from(format!("{}%", decimal(percent(size, root_total), 1)))
+                        .right_aligned(),
                 ),
                 Cell::from(Line::from(human_count(stat.files)).right_aligned()),
             ]);
@@ -341,10 +347,10 @@ fn render_extensions(frame: &mut Frame, area: Rect, browser: &mut Browser) {
         });
     let header = Row::new(vec![
         Cell::from(""),
-        Cell::from("Ext"),
-        Cell::from(Line::from("Size").right_aligned()),
-        Cell::from(Line::from("Share").right_aligned()),
-        Cell::from(Line::from("Files").right_aligned()),
+        Cell::from(tr!("Ext")),
+        Cell::from(Line::from(tr!("Size")).right_aligned()),
+        Cell::from(Line::from(tr!("Share")).right_aligned()),
+        Cell::from(Line::from(tr!("Files")).right_aligned()),
     ])
     .bold()
     .underlined();
@@ -367,8 +373,8 @@ fn render_extensions(frame: &mut Frame, area: Rect, browser: &mut Browser) {
 /// extension is highlighted, how much of the current folder it takes.
 fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
     let title = match browser.selected_id() {
-        Some(id) => format!(" Treemap · {} ", browser.tree.path(id).display()),
-        None => " Treemap ".to_owned(),
+        Some(id) => tr!(" Treemap · {} ", browser.tree.path(id).display()),
+        None => tr!(" Treemap ").to_owned(),
     };
     let mut block = Block::new().borders(Borders::TOP).title(title);
     if let Some(summary) = highlight_summary(browser) {
@@ -385,19 +391,24 @@ fn render_treemap(frame: &mut Frame, area: Rect, browser: &mut Browser) {
 fn highlight_summary(browser: &mut Browser) -> Option<Line<'static>> {
     let total = browser.highlight_total()?;
     let ext = browser.highlight.as_deref()?;
-    let label = if ext.is_empty() { "(none)" } else { ext };
+    let label = if ext.is_empty() { tr!("(none)") } else { ext };
     let color = browser.extensions.color_of(ext);
     let folder = browser.tree.node(browser.current).size(browser.mode);
     let text = if total.files == 0 {
-        format!(" {label}: none in this folder ")
+        tr!(" {}: none in this folder ", label)
     } else {
         let size = total.size(browser.mode);
-        format!(
-            " {label}: {} {}, {} · {:.1}% of this folder ",
-            human_count(total.files),
-            if total.files == 1 { "file" } else { "files" },
+        let files = if total.files == 1 {
+            tr!("1 file").to_owned()
+        } else {
+            tr!("{} files", human_count(total.files))
+        };
+        tr!(
+            " {}: {}, {} · {}% of this folder ",
+            label,
+            files,
             human_size(size),
-            percent(size, folder),
+            decimal(percent(size, folder), 1),
         )
     };
     Some(Line::from(vec![
@@ -417,11 +428,11 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
     let summary = match (&browser.scan, &browser.rescan) {
         (ScanState::Running(job), _) => {
             let found = browser.tree.node(browser.tree.root()).disk;
-            scan_progress(job, "Scanning", found)
+            scan_progress(job, tr!("Scanning"), found)
         }
         (_, Some(rescan)) => scan_progress(
             &rescan.job,
-            &format!("Rescanning {}", rescan.name),
+            &tr!("Rescanning {}", rescan.name),
             browser.tree.node(rescan.folder).disk,
         ),
         (
@@ -431,17 +442,18 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
                 entries,
             },
             None,
-        ) => Line::from(format!(
-            "{} entries scanned in {:.1}s · {} errors ",
+        ) => Line::from(tr!(
+            "{} entries scanned in {}s · {} errors ",
             human_count(*entries),
-            time.as_secs_f64(),
+            decimal(time.as_secs_f64(), 1),
             human_count(*errors),
         ))
         .dim(),
     };
     let [left, right] = Layout::horizontal([
         Constraint::Fill(1),
-        Constraint::Length(summary.width() as u16),
+        // One more column, so the hints never touch the summary.
+        Constraint::Length(summary.width() as u16 + 1),
     ])
     .areas(area);
     frame.render_widget(fitting_key_hints(&keys, left.width), left);
@@ -453,40 +465,40 @@ fn render_footer(frame: &mut Frame, area: Rect, browser: &Browser, has_tabs: boo
 fn disk_keys(browser: &Browser, has_tabs: bool) -> Vec<(&'static str, &'static str)> {
     if browser.extensions_focused {
         return vec![
-            ("↑↓", "highlight"),
-            ("e/enter", "folders"),
-            ("esc", "clear"),
-            ("←→", "up/open"),
-            ("q", "quit"),
+            ("↑↓", tr!("highlight")),
+            ("e/enter", tr!("folders")),
+            ("esc", tr!("clear")),
+            ("←→", tr!("up/open")),
+            ("q", tr!("quit")),
         ];
     }
     let mut keys = vec![
-        ("↑↓", "move"),
-        ("←→", "up/open"),
-        ("a", "size mode"),
-        ("space", "mark"),
+        ("↑↓", tr!("move")),
+        ("←→", tr!("up/open")),
+        ("a", tr!("size mode")),
+        ("space", tr!("mark")),
     ];
     // Moving to the trash and rescanning wait for the scan to finish.
     if !browser.is_scanning() && !browser.is_rescanning() {
         keys.push((
             "d",
             match browser.delete {
-                DeleteMethod::Trash => "trash",
-                DeleteMethod::Permanent => "delete",
+                DeleteMethod::Trash => tr!("trash"),
+                DeleteMethod::Permanent => tr!("delete"),
             },
         ));
-        keys.push(("r/R", "rescan"));
+        keys.push(("r/R", tr!("rescan")));
     }
-    keys.push(("e", "exts"));
+    keys.push(("e", tr!("exts")));
     if browser.highlight.is_some() {
-        keys.push(("esc", "clear highlight"));
+        keys.push(("esc", tr!("clear highlight")));
     }
     if has_tabs {
         keys.push(("⇥", "docker"));
     }
-    keys.push(("s", "settings"));
-    keys.push(("q", "quit"));
-    keys.insert(0, ("F1", "help"));
+    keys.push(("s", tr!("settings")));
+    keys.push(("q", tr!("quit")));
+    keys.insert(0, ("F1", tr!("help")));
     keys
 }
 
@@ -503,10 +515,10 @@ fn scan_progress(job: &ScanJob, what: &str, found: u64) -> Line<'static> {
         spans.push(Span::raw(bar(fraction, 12)).on_dark_gray());
         spans.push(Span::raw(format!(" ~{:.0}% · ", fraction * 100.0)));
     }
-    spans.push(Span::raw(format!(
-        "{} entries · {:.1}s · {} errors ",
+    spans.push(Span::raw(tr!(
+        "{} entries · {}s · {} errors ",
         human_count(entries),
-        elapsed.as_secs_f64(),
+        decimal(elapsed.as_secs_f64(), 1),
         human_count(job.errors()),
     )));
     Line::from(spans).yellow()
@@ -521,13 +533,13 @@ fn render_overlay(frame: &mut Frame, browser: &mut Browser) {
             let done = job.done();
             let progress = match job.items.len() {
                 1 => String::new(),
-                total => format!(" {} of {total}", (done + 1).min(total)),
+                total => tr!(" {} of {}", (done + 1).min(total), total),
             };
             let current = job.items.get(done).or(job.items.last());
             let path = current.map_or_else(String::new, |item| item.path.display().to_string());
             let doing = match job.method {
-                DeleteMethod::Trash => "Moving to the trash",
-                DeleteMethod::Permanent => "Deleting",
+                DeleteMethod::Trash => tr!("Moving to the trash"),
+                DeleteMethod::Permanent => tr!("Deleting"),
             };
             let lines = vec![
                 Line::from(format!(
@@ -546,8 +558,8 @@ fn render_overlay(frame: &mut Frame, browser: &mut Browser) {
     let method = browser.delete;
     if let Some(Overlay::ConfirmTrash { question, .. }) = &mut browser.overlay {
         let confirm = match method {
-            DeleteMethod::Trash => "Move to trash",
-            DeleteMethod::Permanent => "Delete",
+            DeleteMethod::Trash => tr!("Move to trash"),
+            DeleteMethod::Permanent => tr!("Delete"),
         };
         render_question(frame, delete_title(method), lines, question, confirm);
     }
@@ -556,8 +568,8 @@ fn render_overlay(frame: &mut Frame, browser: &mut Browser) {
 /// The title of the dialogs that move entries to the trash or delete them.
 fn delete_title(method: DeleteMethod) -> &'static str {
     match method {
-        DeleteMethod::Trash => "Move to trash",
-        DeleteMethod::Permanent => "Delete permanently",
+        DeleteMethod::Trash => tr!("Move to trash"),
+        DeleteMethod::Permanent => tr!("Delete permanently"),
     }
 }
 
@@ -568,30 +580,25 @@ const DIALOG_PATHS: usize = 5;
 fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec<Line<'static>> {
     let permanent = browser.delete == DeleteMethod::Permanent;
     let note = if permanent {
-        Line::from("This cannot be undone: nothing goes to the trash.")
+        Line::from(tr!("This cannot be undone: nothing goes to the trash."))
             .red()
             .bold()
     } else {
-        Line::from("Disk space is freed when the trash is emptied.").dim()
-    };
-    let (verb, rest) = if permanent {
-        ("Delete", " permanently")
-    } else {
-        ("Move", " to the trash")
+        Line::from(tr!("Disk space is freed when the trash is emptied.")).dim()
     };
     if let [item] = items {
         let node = browser.tree.node(item.id);
         let size = human_size(node.size(browser.mode));
-        let (what, details) = if node.is_dir() {
-            (
-                "this folder",
-                format!("{size} · {} files", human_count(node.files)),
-            )
-        } else {
-            ("this file", size)
+        let (question, details) = match (node.is_dir(), permanent) {
+            (true, true) => (tr!("Delete this folder permanently?"), None),
+            (true, false) => (tr!("Move this folder to the trash?"), None),
+            (false, true) => (tr!("Delete this file permanently?"), Some(size.clone())),
+            (false, false) => (tr!("Move this file to the trash?"), Some(size.clone())),
         };
+        let details =
+            details.unwrap_or_else(|| tr!("{} · {} files", size, human_count(node.files)));
         return vec![
-            Line::from(format!("{verb} {what}{rest}?")).bold(),
+            Line::from(question).bold(),
             Line::default(),
             Line::from(truncate_left(&item.path.display().to_string(), text_width)),
             Line::from(details).dim(),
@@ -601,7 +608,12 @@ fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec
     }
 
     let mut lines = vec![
-        Line::from(format!("{verb} {} marked items{rest}?", items.len())).bold(),
+        Line::from(if permanent {
+            tr!("Delete {} marked items permanently?", items.len())
+        } else {
+            tr!("Move {} marked items to the trash?", items.len())
+        })
+        .bold(),
         Line::default(),
     ];
     for item in items.iter().take(DIALOG_PATHS) {
@@ -611,7 +623,7 @@ fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec
         )));
     }
     if items.len() > DIALOG_PATHS {
-        lines.push(Line::from(format!("and {} more", items.len() - DIALOG_PATHS)).dim());
+        lines.push(Line::from(tr!("and {} more", items.len() - DIALOG_PATHS)).dim());
     }
     let size: u64 = items
         .iter()
@@ -622,7 +634,7 @@ fn trash_lines(browser: &Browser, items: &[TrashItem], text_width: usize) -> Vec
         .map(|item| browser.tree.node(item.id).files)
         .sum();
     lines.extend([
-        Line::from(format!(
+        Line::from(tr!(
             "{} · {} files in all",
             human_size(size),
             human_count(files)
@@ -713,8 +725,8 @@ fn button_line(focus: Answer, confirm: &str) -> (Line<'static>, Vec<Option<Answe
     let spans = vec![
         button(confirm, Answer::Confirm),
         Span::raw("  "),
-        button("Cancel", Answer::Cancel),
-        Span::raw("   enter chooses · ⇥ switch").dim(),
+        button(tr!("Cancel"), Answer::Cancel),
+        Span::raw(tr!("   enter chooses · ⇥ switch")).dim(),
     ];
     let answers = vec![Some(Answer::Confirm), None, Some(Answer::Cancel), None];
     (Line::from(spans), answers)
@@ -803,6 +815,13 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 /// Shortens `text` to at most `max` characters by cutting its beginning,
 /// so the end of a long path (the file name) stays visible.
+/// `text` followed by spaces up to `width` characters; a longer text is
+/// left as it is.
+fn pad_right(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    format!("{text}{}", " ".repeat(width.saturating_sub(len)))
+}
+
 fn truncate_left(text: &str, max: usize) -> String {
     let len = text.chars().count();
     if len <= max {
