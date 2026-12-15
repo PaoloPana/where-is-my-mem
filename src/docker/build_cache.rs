@@ -1,6 +1,7 @@
 //! BuildKit's build cache, read from `docker system df --verbose`.
 
 use super::{Row, field, parse_human_size, run};
+use crate::i18n::tr;
 
 #[derive(Debug, Clone, Default)]
 pub struct CacheRecord {
@@ -40,20 +41,20 @@ impl CacheStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            CacheStatus::InUse => "in use",
-            CacheStatus::Shared => "shared",
-            CacheStatus::Reclaimable => "reclaimable",
+            CacheStatus::InUse => tr!("in use"),
+            CacheStatus::Shared => tr!("shared"),
+            CacheStatus::Reclaimable => tr!("reclaimable"),
         }
     }
 
     pub fn explanation(self) -> &'static str {
         match self {
-            CacheStatus::InUse => "Used by a build that is running.",
+            CacheStatus::InUse => tr!("Used by a build that is running."),
             CacheStatus::Shared => {
-                "Also part of an image: pruning frees nothing while that image exists."
+                tr!("Also part of an image: pruning frees nothing while that image exists.")
             }
             CacheStatus::Reclaimable => {
-                "Only used for builds: `docker builder prune` would free it."
+                tr!("Only used for builds: `docker builder prune` would free it.")
             }
         }
     }

@@ -15,6 +15,7 @@ use super::super::Status;
 use super::super::mouse::{WHEEL_STEP, row_at};
 use super::Browser;
 use crate::extensions::{ExtTotal, extension_of, total_below};
+use crate::i18n::tr;
 use crate::tree::NodeId;
 
 /// While the tree grows, how often the highlighted extension's total in
@@ -94,7 +95,7 @@ impl Browser {
         let node = self.tree.node(id);
         if node.is_dir() {
             self.status = Some(Status::Error(
-                "Select a file to highlight its extension".to_owned(),
+                tr!("Select a file to highlight its extension").to_owned(),
             ));
             return;
         }

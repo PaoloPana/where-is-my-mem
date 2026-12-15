@@ -5,6 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use ratatui::layout::{Position, Rect};
 
 use super::dialog::{Answer, Question};
+use crate::i18n::{LanguageSetting, tr};
 use crate::settings::{DeleteMethod, Settings};
 use crate::tree::SizeMode;
 
@@ -13,28 +14,37 @@ use crate::tree::SizeMode;
 pub enum SettingRow {
     SizeMode,
     Delete,
+    Language,
 }
 
 impl SettingRow {
-    pub const ALL: [SettingRow; 2] = [SettingRow::SizeMode, SettingRow::Delete];
+    pub const ALL: [SettingRow; 3] = [
+        SettingRow::SizeMode,
+        SettingRow::Delete,
+        SettingRow::Language,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            SettingRow::SizeMode => "Size mode",
-            SettingRow::Delete => "Delete with d",
+            SettingRow::SizeMode => tr!("Size mode"),
+            SettingRow::Delete => tr!("Delete with d"),
+            SettingRow::Language => tr!("Language"),
         }
     }
 
     /// The value of this row in `settings`, as shown.
-    pub fn value(self, settings: &Settings) -> &'static str {
+    pub fn value(self, settings: &Settings) -> String {
         match self {
-            SettingRow::SizeMode => match settings.size_mode {
-                SizeMode::Disk => "disk usage",
-                SizeMode::Apparent => "apparent size",
-            },
+            SettingRow::SizeMode => settings.size_mode.label().to_owned(),
             SettingRow::Delete => match settings.delete {
-                DeleteMethod::Trash => "move to the trash",
-                DeleteMethod::Permanent => "delete permanently",
+                DeleteMethod::Trash => tr!("move to the trash").to_owned(),
+                DeleteMethod::Permanent => tr!("delete permanently").to_owned(),
+            },
+            SettingRow::Language => match settings.language {
+                LanguageSetting::System => {
+                    tr!("system ({})", LanguageSetting::System.resolve().name())
+                }
+                fixed => fixed.resolve().name().to_owned(),
             },
         }
     }
@@ -44,13 +54,19 @@ impl SettingRow {
     pub fn help(self, settings: &Settings) -> &'static str {
         match (self, settings) {
             (SettingRow::SizeMode, s) if s.size_mode == SizeMode::Disk => {
-                "Space taken on disk, like du. Also toggled with a."
+                tr!("Space taken on disk, like du. Also toggled with a.")
             }
-            (SettingRow::SizeMode, _) => "Length of the files, like du --apparent-size.",
+            (SettingRow::SizeMode, _) => tr!("Length of the files, like du --apparent-size."),
             (SettingRow::Delete, s) if s.delete == DeleteMethod::Trash => {
-                "Entries go to the system trash and can be restored."
+                tr!("Entries go to the system trash and can be restored.")
             }
-            (SettingRow::Delete, _) => "Entries are deleted at once and cannot be restored.",
+            (SettingRow::Delete, _) => {
+                tr!("Entries are deleted at once and cannot be restored.")
+            }
+            (SettingRow::Language, s) if s.language == LanguageSetting::System => {
+                tr!("Follows the language of the system; English if it is not translated.")
+            }
+            (SettingRow::Language, _) => tr!("Shown in this language, whatever the system's."),
         }
     }
 
@@ -58,6 +74,7 @@ impl SettingRow {
         match self {
             SettingRow::SizeMode => settings.size_mode = settings.size_mode.toggled(),
             SettingRow::Delete => settings.delete = settings.delete.toggled(),
+            SettingRow::Language => settings.language = settings.language.next(),
         }
     }
 }
@@ -161,7 +178,11 @@ mod tests {
         assert_eq!(dialog.draft.size_mode, SizeMode::Apparent);
         assert_eq!(press(&mut dialog, KeyCode::Down), SettingsOutcome::Stay);
         assert_eq!(press(&mut dialog, KeyCode::Down), SettingsOutcome::Stay);
-        assert_eq!(dialog.cursor, 1, "stops at the last row");
+        assert_eq!(press(&mut dialog, KeyCode::Down), SettingsOutcome::Stay);
+        assert_eq!(dialog.cursor, 2, "stops at the last row");
+        assert_eq!(press(&mut dialog, KeyCode::Right), SettingsOutcome::Stay);
+        assert_eq!(dialog.draft.language, LanguageSetting::English);
+        assert_eq!(press(&mut dialog, KeyCode::Up), SettingsOutcome::Stay);
         assert_eq!(
             press(&mut dialog, KeyCode::Char(' ')),
             SettingsOutcome::Stay
@@ -182,6 +203,7 @@ mod tests {
             SettingsOutcome::Save(Settings {
                 size_mode: SizeMode::Disk,
                 delete: DeleteMethod::Permanent,
+                language: LanguageSetting::English,
             })
         );
     }

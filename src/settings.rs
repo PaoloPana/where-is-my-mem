@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::LanguageSetting;
 use crate::tree::SizeMode;
 
 /// Everything the settings dialog changes. A setting missing from the file
@@ -18,6 +19,8 @@ pub struct Settings {
     pub size_mode: SizeMode,
     /// What `d` does with entries in the disk tab.
     pub delete: DeleteMethod,
+    /// Language of the interface.
+    pub language: LanguageSetting,
 }
 
 /// How the disk tab gets rid of entries.
@@ -112,6 +115,7 @@ mod tests {
         assert_eq!(settings, Settings::default());
         assert_eq!(settings.size_mode, SizeMode::Disk);
         assert_eq!(settings.delete, DeleteMethod::Trash);
+        assert_eq!(settings.language, LanguageSetting::System);
     }
 
     #[test]
@@ -121,12 +125,14 @@ mod tests {
         let settings = Settings {
             size_mode: SizeMode::Apparent,
             delete: DeleteMethod::Permanent,
+            language: LanguageSetting::Italian,
         };
         settings.save(&path).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# where-is-my-mem"));
         assert!(text.contains("size-mode = \"apparent\""), "{text}");
         assert!(text.contains("delete = \"permanent\""), "{text}");
+        assert!(text.contains("language = \"italian\""), "{text}");
         assert_eq!(Settings::load(&path).unwrap(), settings);
         assert!(!path.with_extension("toml.tmp").exists());
     }
@@ -141,6 +147,7 @@ mod tests {
             Settings {
                 size_mode: SizeMode::Disk,
                 delete: DeleteMethod::Permanent,
+                language: LanguageSetting::System,
             }
         );
     }

@@ -33,8 +33,9 @@ use super::{
     render_question, rows_below_header, scroll_into_view, spinner, status_line, truncate_left,
 };
 use crate::app::{DockerOverlay, DockerTab, DockerView, ListCursor, MarkedBatch, Removable};
-use crate::docker::{CleanupOption, Container, parse_rfc3339};
+use crate::docker::{CleanupOption, Container, parse_rfc3339, state_label};
 use crate::format::{human_age, human_count, human_size_decimal};
+use crate::i18n::{plural, tr, translate};
 
 /// Rows of the details panel, borders included.
 const DETAILS_HEIGHT: u16 = 11;
@@ -138,7 +139,7 @@ fn render_list(
     let position = format!("{}/{}", (cursor.selected + 1).min(len), len);
     let corner = match cursor.marked.len() {
         0 => format!(" {position} "),
-        n => format!(" {n} marked · {position} "),
+        n => tr!(" {} marked · {} ", n, position),
     };
     let block = block.title_bottom(Line::from(corner).right_aligned());
     if len == 0 {
@@ -154,7 +155,7 @@ fn render_list(
     let visible = cursor.offset..(cursor.offset + cursor.height).min(len);
 
     let header = Row::new(columns.iter().map(|c| {
-        let title = Line::from(c.title);
+        let title = Line::from(translate(c.title));
         Cell::from(if c.right_aligned {
             title.right_aligned()
         } else {
@@ -173,7 +174,7 @@ fn render_list(
 }
 
 fn render_details(frame: &mut Frame, area: Rect, lines: Option<Vec<Line<'static>>>) {
-    let block = Block::bordered().title(" Details ");
+    let block = Block::bordered().title(tr!(" Details "));
     match lines {
         Some(lines) => frame.render_widget(Paragraph::new(lines).block(block), area),
         None => frame.render_widget(block, area),
@@ -182,7 +183,7 @@ fn render_details(frame: &mut Frame, area: Rect, lines: Option<Vec<Line<'static>
 
 /// A line of the details panel: a dimmed label, then its value.
 fn field(label: &str, value: Vec<Span<'static>>) -> Line<'static> {
-    let mut spans = vec![Span::raw(format!("{label:<11}")).dim()];
+    let mut spans = vec![Span::raw(super::pad_right(label, 11)).dim()];
     spans.extend(value);
     Line::from(spans)
 }
@@ -209,20 +210,20 @@ fn users_summary(containers: &[Container]) -> Line<'static> {
     let active = containers.iter().filter(|c| c.is_active()).count();
     match (total, active) {
         (0, _) => Line::from("—").dim(),
-        (t, a) if t == a => Line::from(format!("{t} running")),
-        (t, 0) => Line::from(format!("{t} stopped")),
-        (t, a) => Line::from(format!("{a} running, {} stopped", t - a)),
+        (t, a) if t == a => Line::from(tr!("{} running", t)),
+        (t, 0) => Line::from(tr!("{} stopped", t)),
+        (t, a) => Line::from(tr!("{} running, {} stopped", a, t - a)),
     }
 }
 
 /// "web (running), db (exited)", or a dimmed "none".
 fn users_list(containers: &[Container]) -> Span<'static> {
     if containers.is_empty() {
-        return Span::raw("none").dim();
+        return Span::raw(tr!("none")).dim();
     }
     let list: Vec<String> = containers
         .iter()
-        .map(|c| format!("{} ({})", c.name, c.state))
+        .map(|c| format!("{} ({})", c.name, state_label(&c.state)))
         .collect();
     Span::raw(list.join(", "))
 }
@@ -265,18 +266,20 @@ fn render_header(frame: &mut Frame, area: Rect, tab: &DockerTab) {
     let mut spans = Vec::new();
     if let Some(snapshot) = &tab.snapshot {
         let totals = &snapshot.totals;
-        let (noun, usage) = match tab.view {
-            DockerView::Images => ("images", &totals.images),
-            DockerView::Containers => ("containers", &totals.containers),
-            DockerView::Volumes => ("volumes", &totals.volumes),
-            DockerView::BuildCache => ("build cache records", &totals.build_cache),
+        let count = human_count(tab.len(tab.view) as u64);
+        let (title, usage) = match tab.view {
+            DockerView::Images => (tr!("{} images", count), &totals.images),
+            DockerView::Containers => (tr!("{} containers", count), &totals.containers),
+            DockerView::Volumes => (tr!("{} volumes", count), &totals.volumes),
+            DockerView::BuildCache => (tr!("{} build cache records", count), &totals.build_cache),
         };
-        spans.push(Span::raw(format!("{} {noun}", human_count(tab.len(tab.view) as u64))).bold());
+        spans.push(Span::raw(title).bold());
         if let Some(usage) = usage {
             spans.push(
-                Span::raw(format!(
+                Span::raw(tr!(
                     " · {} on disk · {} reclaimable",
-                    usage.size, usage.reclaimable
+                    usage.size,
+                    usage.reclaimable
                 ))
                 .dim(),
             );
@@ -284,7 +287,7 @@ fn render_header(frame: &mut Frame, area: Rect, tab: &DockerTab) {
     }
     if let Some(job) = &tab.loading {
         spans.push(
-            Span::raw(format!(
+            Span::raw(tr!(
                 " {} reading from Docker…",
                 spinner(job.started.elapsed())
             ))
@@ -297,16 +300,16 @@ fn render_header(frame: &mut Frame, area: Rect, tab: &DockerTab) {
 /// Shown until the first successful read: progress or the error.
 fn render_placeholder(frame: &mut Frame, area: Rect, tab: &DockerTab) {
     let (lines, color) = if let Some(job) = &tab.loading {
-        let text = format!("{} Reading from Docker…", spinner(job.started.elapsed()));
+        let text = tr!("{} Reading from Docker…", spinner(job.started.elapsed()));
         (vec![Line::from(text).bold()], Color::Reset)
     } else if let Some(error) = &tab.error {
         let mut lines = vec![
-            Line::from("Cannot read from Docker").bold(),
+            Line::from(tr!("Cannot read from Docker")).bold(),
             Line::default(),
         ];
         lines.extend(error.lines().map(|line| Line::from(line.to_owned())));
         lines.push(Line::default());
-        lines.push(Line::from("Press r to try again.").dim());
+        lines.push(Line::from(tr!("Press r to try again.")).dim());
         (lines, Color::Red)
     } else {
         return;
@@ -337,25 +340,27 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
         // A failed refresh keeps the old lists on screen and explains why here.
         (None, Some(error), Some(_)) => {
             let first = error.lines().next().unwrap_or_default();
-            Line::from(format!(" ✗ Refresh failed: {first}"))
-                .red()
-                .bold()
+            Line::from(tr!(" ✗ Refresh failed: {}", first)).red().bold()
         }
         _ => {
-            let mut keys = vec![("F1", "help"), ("↑↓", "move"), ("←→", "view")];
+            let mut keys = vec![
+                ("F1", tr!("help")),
+                ("↑↓", tr!("move")),
+                ("←→", tr!("view")),
+            ];
             match tab.view {
                 DockerView::Images | DockerView::Containers => {
-                    keys.extend([("space", "mark"), ("d", "remove")]);
+                    keys.extend([("space", tr!("mark")), ("d", tr!("remove"))]);
                 }
-                DockerView::Volumes => keys.extend([("space", "mark"), ("d", "delete")]),
-                DockerView::BuildCache => keys.push(("p", "prune")),
+                DockerView::Volumes => keys.extend([("space", tr!("mark")), ("d", tr!("delete"))]),
+                DockerView::BuildCache => keys.push(("p", tr!("prune"))),
             }
             keys.extend([
-                ("c", "clean up"),
-                ("r", "refresh"),
-                ("⇥", "disk"),
-                ("s", "settings"),
-                ("q", "quit"),
+                ("c", tr!("clean up")),
+                ("r", tr!("refresh")),
+                ("⇥", tr!("disk")),
+                ("s", tr!("settings")),
+                ("q", tr!("quit")),
             ]);
             key_hints(&keys)
         }
@@ -367,10 +372,26 @@ fn render_footer(frame: &mut Frame, area: Rect, tab: &DockerTab) {
 /// removal.
 fn removal_words(target: &Removable) -> (&'static str, &'static str, &'static str) {
     match target {
-        Removable::Image(_) => ("Remove image", "Removing the image…", "Remove"),
-        Removable::Container(_) => ("Remove container", "Removing the container…", "Remove"),
-        Removable::Volume(_) => ("Delete volume", "Deleting the volume…", "Delete"),
-        Removable::BuildCache { .. } => ("Prune build cache", "Pruning the build cache…", "Prune"),
+        Removable::Image(_) => (
+            tr!("Remove image"),
+            tr!("Removing the image…"),
+            tr!("Remove"),
+        ),
+        Removable::Container(_) => (
+            tr!("Remove container"),
+            tr!("Removing the container…"),
+            tr!("Remove"),
+        ),
+        Removable::Volume(_) => (
+            tr!("Delete volume"),
+            tr!("Deleting the volume…"),
+            tr!("Delete"),
+        ),
+        Removable::BuildCache { .. } => (
+            tr!("Prune build cache"),
+            tr!("Pruning the build cache…"),
+            tr!("Prune"),
+        ),
     }
 }
 
@@ -402,9 +423,9 @@ fn render_overlay(frame: &mut Frame, tab: &mut DockerTab) {
         }
         DockerOverlay::ConfirmMarked { batch, question } => {
             let (title, confirm) = match batch.view {
-                DockerView::Volumes => ("Delete volumes", "Delete"),
-                DockerView::Containers => ("Remove containers", "Remove"),
-                _ => ("Remove images", "Remove"),
+                DockerView::Volumes => (tr!("Delete volumes"), tr!("Delete")),
+                DockerView::Containers => (tr!("Remove containers"), tr!("Remove")),
+                _ => (tr!("Remove images"), tr!("Remove")),
             };
             render_question(
                 frame,
@@ -427,10 +448,10 @@ fn render_overlay(frame: &mut Frame, tab: &mut DockerTab) {
             let lines = cleanup::dialog_lines(dialog, cleanup_counts);
             let area = render_question(
                 frame,
-                "Clean up Docker",
+                tr!("Clean up Docker"),
                 lines,
                 &mut dialog.question,
-                "Remove ticked",
+                tr!("Remove ticked"),
             );
             // Record where each option's row is, for clicks.
             let (x, y) = dialog_text_origin(area);
@@ -455,66 +476,86 @@ const DIALOG_SKIPPED: usize = 3;
 /// What the confirmation says about removing the marked entries of a view.
 fn marked_lines(batch: &MarkedBatch, text_width: usize) -> Vec<Line<'static>> {
     let plan = &batch.plan;
-    let (labels, size, noun): (Vec<String>, u64, &str) = match batch.view {
+    let (labels, size): (Vec<String>, u64) = match batch.view {
         DockerView::Containers => (
             plan.containers.iter().map(|c| c.name.clone()).collect(),
             plan.containers.iter().map(|c| c.size_rw).sum(),
-            "container",
         ),
         DockerView::Volumes => (
             plan.volumes.iter().map(|v| v.label().to_owned()).collect(),
             plan.volumes.iter().filter_map(|v| v.size).sum(),
-            "volume",
         ),
         _ => (
             plan.images.iter().map(|i| i.label().to_owned()).collect(),
             plan.images.iter().map(|i| i.size).sum(),
-            "image",
         ),
     };
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
-    let n = labels.len();
+    let n = labels.len() as u64;
     let question = match batch.view {
-        DockerView::Volumes => format!("Delete {n} marked volume{} and their data?", plural(n)),
-        _ => format!("Remove {n} marked {noun}{}?", plural(n)),
+        DockerView::Volumes => plural(
+            n,
+            "Delete {} marked volume and its data?",
+            "Delete {} marked volumes and their data?",
+        ),
+        DockerView::Containers => plural(
+            n,
+            "Remove {} marked container?",
+            "Remove {} marked containers?",
+        ),
+        _ => plural(n, "Remove {} marked image?", "Remove {} marked images?"),
     };
+    let n = labels.len();
 
     let mut lines = vec![Line::from(question).bold(), Line::default()];
     for label in labels.iter().take(DIALOG_ENTRIES) {
         lines.push(Line::from(truncate_left(label, text_width)));
     }
     if n > DIALOG_ENTRIES {
-        lines.push(Line::from(format!("and {} more", n - DIALOG_ENTRIES)).dim());
+        lines.push(Line::from(tr!("and {} more", n - DIALOG_ENTRIES)).dim());
     }
-    lines.push(Line::from(format!("{} in all", size_text(Some(size)))).dim());
+    lines.push(Line::from(tr!("{} in all", size_text(Some(size)))).dim());
 
     let skipped = batch.skipped.len();
     if skipped > 0 {
         lines.push(Line::default());
-        lines.push(
-            Line::from(format!(
-                "{skipped} marked {noun}{} left alone:",
-                plural(skipped)
-            ))
-            .yellow(),
-        );
+        let left_alone = match batch.view {
+            DockerView::Volumes => plural(
+                skipped as u64,
+                "{} marked volume left alone:",
+                "{} marked volumes left alone:",
+            ),
+            DockerView::Containers => plural(
+                skipped as u64,
+                "{} marked container left alone:",
+                "{} marked containers left alone:",
+            ),
+            _ => plural(
+                skipped as u64,
+                "{} marked image left alone:",
+                "{} marked images left alone:",
+            ),
+        };
+        lines.push(Line::from(left_alone).yellow());
         for reason in batch.skipped.iter().take(DIALOG_SKIPPED) {
             lines.push(Line::from(truncate_right(reason, text_width)).dim());
         }
         if skipped > DIALOG_SKIPPED {
-            lines.push(Line::from(format!("and {} more", skipped - DIALOG_SKIPPED)).dim());
+            lines.push(Line::from(tr!("and {} more", skipped - DIALOG_SKIPPED)).dim());
         }
     }
 
     lines.push(Line::default());
     lines.push(match batch.view {
-        DockerView::Volumes => Line::from("The data is deleted for good: volumes have no trash.")
-            .red()
-            .bold(),
-        DockerView::Containers => {
-            Line::from("The files they added or changed go with them; their volumes stay.").dim()
+        DockerView::Volumes => {
+            Line::from(tr!("The data is deleted for good: volumes have no trash."))
+                .red()
+                .bold()
         }
-        _ => Line::from("Layers shared with other images stay on disk.").dim(),
+        DockerView::Containers => Line::from(tr!(
+            "The files they added or changed go with them; their volumes stay."
+        ))
+        .dim(),
+        _ => Line::from(tr!("Layers shared with other images stay on disk.")).dim(),
     });
     lines
 }

@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Clear, Padding, Paragraph};
 
 use super::{DIALOG_MAX_WIDTH, centered, dialog_text_width};
 use crate::app::{HelpDialog, HelpSection};
+use crate::i18n::tr;
 
 /// Width of the key column, so the actions line up.
 const KEY_WIDTH: usize = 15;
@@ -26,17 +27,18 @@ pub(super) fn render(frame: &mut Frame, help: &mut HelpDialog) {
     help.scroll = help.scroll.min(help.max_scroll);
 
     let position = if help.max_scroll == 0 {
-        " esc close ".to_owned()
+        tr!(" esc close ").to_owned()
     } else {
         let last = (help.scroll + visible).min(lines.len());
-        format!(
-            " ↑↓ scroll · {}–{last} of {} · esc close ",
+        tr!(
+            " ↑↓ scroll · {}–{} of {} · esc close ",
             help.scroll + 1,
+            last,
             lines.len()
         )
     };
     let block = Block::bordered()
-        .title(" Help ")
+        .title(tr!(" Help "))
         .title_bottom(Line::from(position).alignment(Alignment::Right))
         .border_style(Style::new().fg(Color::Yellow))
         .padding(Padding::uniform(1));
@@ -73,17 +75,21 @@ fn help_lines(sections: &[HelpSection], width: usize) -> Vec<Line<'static>> {
 mod tests {
     use super::*;
     use crate::app::Tab;
+    use crate::i18n::{self, Language};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
     #[test]
     fn every_line_fits_a_full_width_dialog() {
         let width = DIALOG_MAX_WIDTH as usize - 4;
-        let sections = crate::app::HelpDialog::new(Tab::Disk, true).sections;
-        for section in &sections {
-            for (key, action) in &section.keys {
-                assert!(key.chars().count() < KEY_WIDTH, "{key}");
-                assert!(KEY_WIDTH + 1 + action.chars().count() <= width, "{action}");
+        for language in Language::ALL {
+            i18n::set_language(language);
+            let sections = crate::app::HelpDialog::new(Tab::Disk, true).sections;
+            for section in &sections {
+                for (key, action) in &section.keys {
+                    assert!(key.chars().count() < KEY_WIDTH, "{key}");
+                    assert!(KEY_WIDTH + 1 + action.chars().count() <= width, "{action}");
+                }
             }
         }
     }

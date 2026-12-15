@@ -13,14 +13,15 @@ use super::{
 use crate::app::DockerTab;
 use crate::docker::{Volume, VolumeStatus, short_id};
 use crate::format::human_count;
+use crate::i18n::{tr, tr_key};
 use crate::ui::truncate_left;
 
 const COLUMNS: [Column; 5] = [
-    column("Volume", Constraint::Fill(1)),
-    column("Driver", Constraint::Length(8)),
-    column("Containers", Constraint::Length(21)),
-    right("Size", Constraint::Length(10)),
-    column("Status", Constraint::Length(10)),
+    column(tr_key!("Volume"), Constraint::Fill(1)),
+    column(tr_key!("Driver"), Constraint::Length(8)),
+    column(tr_key!("Containers"), Constraint::Length(21)),
+    right(tr_key!("Size"), Constraint::Length(10)),
+    column(tr_key!("Status"), Constraint::Length(10)),
 ];
 
 fn color(status: VolumeStatus) -> Color {
@@ -45,8 +46,8 @@ pub(super) fn render(
         (s.label(), n, color(s))
     });
     let empty = match snapshot.and_then(|s| s.df_error.as_deref()) {
-        Some(error) => Line::from(format!("Cannot read volumes: {error}")).red(),
-        None => Line::from("No volumes.").dim(),
+        Some(error) => Line::from(tr!("Cannot read volumes: {}", error)).red(),
+        None => Line::from(tr!("No volumes.")).dim(),
     };
     let marked = tab.volumes.marked.clone();
     render_list(
@@ -87,7 +88,7 @@ fn name_line(volume: &Volume) -> Line<'static> {
     if volume.is_anonymous() {
         Line::from(vec![
             Span::raw(short_id(&volume.name).to_owned()),
-            Span::raw(" anonymous").dim(),
+            Span::raw(tr!(" anonymous")).dim(),
         ])
     } else {
         Line::from(volume.name.clone())
@@ -100,8 +101,8 @@ pub(super) fn confirm_lines(volume: &Volume, text_width: usize) -> Vec<Line<'sta
     let mut facts = vec![
         volume.driver.clone(),
         match volume.size {
-            Some(bytes) => format!("about {}", size_text(Some(bytes))),
-            None => "size unknown".to_owned(),
+            Some(bytes) => tr!("about {}", size_text(Some(bytes))),
+            None => tr!("size unknown").to_owned(),
         },
     ];
     if !volume.labels.is_empty() {
@@ -110,18 +111,18 @@ pub(super) fn confirm_lines(volume: &Volume, text_width: usize) -> Vec<Line<'sta
     let name = if volume.is_anonymous() {
         Line::from(vec![
             Span::raw(volume.label().to_owned()),
-            Span::raw(" (anonymous)").dim(),
+            Span::raw(tr!(" (anonymous)")).dim(),
         ])
     } else {
         Line::from(truncate_left(&volume.name, text_width))
     };
     vec![
-        Line::from("Delete this volume and its data?").bold(),
+        Line::from(tr!("Delete this volume and its data?")).bold(),
         Line::default(),
         name,
         Line::from(facts.join(" · ")).dim(),
         Line::default(),
-        Line::from("The data is deleted for good: volumes have no trash.")
+        Line::from(tr!("The data is deleted for good: volumes have no trash."))
             .red()
             .bold(),
     ]
@@ -132,18 +133,18 @@ fn detail_lines(volume: &Volume) -> Vec<Line<'static>> {
     let size = match volume.size {
         Some(bytes) => vec![
             Span::raw(size_text(Some(bytes))).bold(),
-            Span::raw(format!(" (about {} bytes)", human_count(bytes))).dim(),
+            Span::raw(tr!(" (about {} bytes)", human_count(bytes))).dim(),
         ],
-        None => vec![Span::raw("not measured by Docker for this driver").dim()],
+        None => vec![Span::raw(tr!("not measured by Docker for this driver")).dim()],
     };
     let mut lines = vec![
         field(
-            "Status",
+            tr!("Status"),
             vec![
                 status_span(status.label(), color(status)).bold(),
                 Span::raw(format!("  {}", volume.explanation())),
                 Span::raw(if volume.removal_blocker().is_none() {
-                    "  Press d to delete it."
+                    tr!("  Press d to delete it.")
                 } else {
                     ""
                 })
@@ -151,28 +152,34 @@ fn detail_lines(volume: &Volume) -> Vec<Line<'static>> {
             ],
         ),
         field(
-            "Name",
+            tr!("Name"),
             vec![
                 Span::raw(volume.name.clone()),
                 Span::raw(if volume.is_anonymous() {
-                    " (anonymous)"
+                    tr!(" (anonymous)")
                 } else {
                     ""
                 })
                 .dim(),
             ],
         ),
-        field("Driver", vec![Span::raw(volume.driver.clone())]),
-        field("Mountpoint", vec![Span::raw(volume.mountpoint.clone())]),
-        field("Size", size),
-        field("Containers", vec![users_list(&volume.containers)]),
+        field(tr!("Driver"), vec![Span::raw(volume.driver.clone())]),
+        field(
+            tr!("Mountpoint"),
+            vec![Span::raw(volume.mountpoint.clone())],
+        ),
+        field(tr!("Size"), size),
+        field(tr!("Containers"), vec![users_list(&volume.containers)]),
     ];
     if !volume.labels.is_empty() {
-        lines.push(field("Labels", vec![Span::raw(volume.labels.clone())]));
+        lines.push(field(tr!("Labels"), vec![Span::raw(volume.labels.clone())]));
     }
     lines.push(Line::default());
     lines.push(
-        Line::from("Volume sizes come from `docker system df` and are rounded by Docker.").dim(),
+        Line::from(tr!(
+            "Volume sizes come from `docker system df` and are rounded by Docker."
+        ))
+        .dim(),
     );
     lines
 }

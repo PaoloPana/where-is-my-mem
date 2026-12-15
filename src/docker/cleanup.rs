@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{Container, Image, Snapshot, Volume, remove_container, remove_image, remove_volume};
+use crate::i18n::{plural, tr, tr_key};
 
 /// What the cleanup can remove, in the order offered to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,9 +25,9 @@ impl CleanupOption {
 
     pub fn label(self) -> &'static str {
         match self {
-            CleanupOption::Images => "All unused images",
-            CleanupOption::Containers => "All stopped containers",
-            CleanupOption::Volumes => "All volumes no container uses",
+            CleanupOption::Images => tr!("All unused images"),
+            CleanupOption::Containers => tr!("All stopped containers"),
+            CleanupOption::Volumes => tr!("All volumes no container uses"),
         }
     }
 }
@@ -155,30 +156,45 @@ impl CleanupReport {
     /// "Removed 3 containers, 5 images and 1 volume", plus the first failure.
     pub fn summary(&self) -> String {
         let parts: Vec<String> = [
-            (self.containers.len(), "container"),
-            (self.images.len(), "image"),
-            (self.volumes.len(), "volume"),
+            (
+                self.containers.len(),
+                tr_key!("{} container"),
+                tr_key!("{} containers"),
+            ),
+            (self.images.len(), tr_key!("{} image"), tr_key!("{} images")),
+            (
+                self.volumes.len(),
+                tr_key!("{} volume"),
+                tr_key!("{} volumes"),
+            ),
         ]
         .into_iter()
-        .filter(|&(n, _)| n > 0)
-        .map(|(n, noun)| format!("{n} {noun}{}", if n == 1 { "" } else { "s" }))
+        .filter(|&(n, _, _)| n > 0)
+        .map(|(n, one, many)| plural(n as u64, one, many))
         .collect();
         // Volumes alone are "deleted", as everywhere else, since their data goes.
         let only_volumes = self.containers.is_empty() && self.images.is_empty();
-        let verb = if only_volumes && !self.volumes.is_empty() {
-            "Deleted"
-        } else {
-            "Removed"
+        let list = match parts.as_slice() {
+            [] => String::new(),
+            [only] => only.clone(),
+            [rest @ .., last] => tr!("{} and {}", rest.join(", "), last),
         };
-        let removed = match parts.as_slice() {
-            [] => "Removed nothing".to_owned(),
-            [only] => format!("{verb} {only}"),
-            [rest @ .., last] => format!("{verb} {} and {last}", rest.join(", ")),
+        let removed = if parts.is_empty() {
+            tr!("Removed nothing").to_owned()
+        } else if only_volumes {
+            tr!("Deleted {}", list)
+        } else {
+            tr!("Removed {}", list)
         };
         match self.failures.as_slice() {
             [] => removed,
-            [first] => format!("{removed}; 1 failed: {first}"),
-            [first, ..] => format!("{removed}; {} failed, first: {first}", self.failures.len()),
+            [first] => tr!("{}; 1 failed: {}", removed, first),
+            [first, ..] => tr!(
+                "{}; {} failed, first: {}",
+                removed,
+                self.failures.len(),
+                first
+            ),
         }
     }
 }

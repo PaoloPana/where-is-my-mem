@@ -12,14 +12,15 @@ use super::{
 };
 use crate::app::DockerTab;
 use crate::docker::{CacheRecord, CacheStatus};
+use crate::i18n::{tr, tr_key};
 
 const COLUMNS: [Column; 6] = [
-    column("Step", Constraint::Fill(1)),
-    column("Type", Constraint::Length(16)),
-    column("Last used", Constraint::Length(18)),
-    right("Uses", Constraint::Length(5)),
-    right("Size", Constraint::Length(10)),
-    column("Status", Constraint::Length(14)),
+    column(tr_key!("Step"), Constraint::Fill(1)),
+    column(tr_key!("Type"), Constraint::Length(16)),
+    column(tr_key!("Last used"), Constraint::Length(18)),
+    right(tr_key!("Uses"), Constraint::Length(5)),
+    right(tr_key!("Size"), Constraint::Length(10)),
+    column(tr_key!("Status"), Constraint::Length(14)),
 ];
 
 fn color(status: CacheStatus) -> Color {
@@ -44,8 +45,8 @@ pub(super) fn render(
         (s.label(), n, color(s))
     });
     let empty = match snapshot.and_then(|s| s.df_error.as_deref()) {
-        Some(error) => Line::from(format!("Cannot read the build cache: {error}")).red(),
-        None => Line::from("The build cache is empty.").dim(),
+        Some(error) => Line::from(tr!("Cannot read the build cache: {}", error)).red(),
+        None => Line::from(tr!("The build cache is empty.")).dim(),
     };
     render_list(
         frame,
@@ -83,17 +84,22 @@ pub(super) fn render(
 
 /// The prune confirmation, for `records` reclaimable records of `size` bytes.
 pub(super) fn confirm_lines(records: usize, size: u64) -> Vec<Line<'static>> {
-    let plural = if records == 1 { "" } else { "s" };
+    let size = size_text(Some(size));
+    let removes = if records == 1 {
+        tr!("Removes 1 reclaimable record, about {}.", size)
+    } else {
+        tr!("Removes {} reclaimable records, about {}.", records, size)
+    };
     vec![
-        Line::from("Prune the build cache?").bold(),
+        Line::from(tr!("Prune the build cache?")).bold(),
         Line::default(),
-        Line::from(format!(
-            "Removes {records} reclaimable record{plural}, about {}.",
-            size_text(Some(size))
-        )),
-        Line::from("Records in use or shared with images stay.").dim(),
+        Line::from(removes),
+        Line::from(tr!("Records in use or shared with images stay.")).dim(),
         Line::default(),
-        Line::from("Builds that need them again will be slower until the cache is rebuilt.").dim(),
+        Line::from(tr!(
+            "Builds that need them again will be slower until the cache is rebuilt."
+        ))
+        .dim(),
     ]
 }
 
@@ -109,41 +115,47 @@ fn step(record: &CacheRecord) -> String {
 fn detail_lines(record: &CacheRecord) -> Vec<Line<'static>> {
     let status = record.status();
     let last_used = if record.last_used.is_empty() {
-        "never".to_owned()
+        tr!("never").to_owned()
     } else {
         let uses = match record.usage_count {
-            1 => "once".to_owned(),
-            n => format!("{n} times"),
+            1 => tr!("once").to_owned(),
+            n => tr!("{} times", n),
         };
-        format!(
-            "{} ({}) · used {uses}",
+        tr!(
+            "{} ({}) · used {}",
             display_date(&record.last_used),
             record.last_used_since,
+            uses
         )
     };
     vec![
         field(
-            "Status",
+            tr!("Status"),
             vec![
                 status_span(status.label(), color(status)).bold(),
                 Span::raw(format!("  {}", status.explanation())),
                 Span::raw(if status == CacheStatus::Reclaimable {
-                    "  Press p to prune the reclaimable records."
+                    tr!("  Press p to prune the reclaimable records.")
                 } else {
                     ""
                 })
                 .dim(),
             ],
         ),
-        field("Step", vec![Span::raw(step(record))]),
-        field("ID", vec![Span::raw(record.id.clone())]),
-        field("Type", vec![Span::raw(record.kind.clone())]),
-        field("Created", vec![Span::raw(display_date(&record.created))]),
-        field("Last used", vec![Span::raw(last_used)]),
-        field("Size", vec![Span::raw(size_text(record.size)).bold()]),
+        field(tr!("Step"), vec![Span::raw(step(record))]),
+        field(tr!("ID"), vec![Span::raw(record.id.clone())]),
+        field(tr!("Type"), vec![Span::raw(record.kind.clone())]),
+        field(
+            tr!("Created"),
+            vec![Span::raw(display_date(&record.created))],
+        ),
+        field(tr!("Last used"), vec![Span::raw(last_used)]),
+        field(tr!("Size"), vec![Span::raw(size_text(record.size)).bold()]),
         Line::default(),
-        Line::from("Build cache sizes come from `docker system df` and are rounded by Docker.")
-            .dim(),
+        Line::from(tr!(
+            "Build cache sizes come from `docker system df` and are rounded by Docker."
+        ))
+        .dim(),
     ]
 }
 

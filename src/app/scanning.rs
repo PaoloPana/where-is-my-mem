@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 
 use crate::extensions::{self, ExtStat, ExtensionTable};
+use crate::i18n::tr;
 use crate::scan::{DirToken, Listing, Progress, ScanOptions, Scanner};
 use crate::tree::{NodeId, Tree};
 
@@ -79,7 +80,7 @@ impl ScanJob {
     /// holds only the root until listings are received.
     pub fn start(root: &Path, opts: ScanOptions, threads: Option<usize>) -> Result<(Tree, Self)> {
         let scanner =
-            Scanner::new(root, opts).with_context(|| format!("cannot scan {}", root.display()))?;
+            Scanner::new(root, opts).with_context(|| tr!("cannot scan {}", root.display()))?;
         let tree = Tree::new(scanner.root_entry(), root.to_path_buf());
         let expected = scanner.expected_disk();
         let mut job = ScanJob::spawn(scanner, &tree, tree.root(), threads)?;
@@ -101,7 +102,7 @@ impl ScanJob {
             .stack_size(SCAN_STACK_SIZE)
             .thread_name(|i| format!("scan-{i}"))
             .build()
-            .context("cannot start scanner threads")?;
+            .context(tr!("cannot start scanner threads"))?;
         let progress = Arc::new(Progress::default());
         let (tx, rx) = mpsc::channel();
 
@@ -119,7 +120,7 @@ impl ScanJob {
                 });
                 let _ = tx.send(ScanEvent::Finished);
             })
-            .context("cannot start scan thread")?;
+            .context(tr!("cannot start scan thread"))?;
 
         Ok(ScanJob {
             progress,
@@ -184,7 +185,9 @@ impl ScanJob {
                 }
                 Ok(ScanEvent::Finished) => return Ok(Received::Finished),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return Err(anyhow!("the scan thread crashed")),
+                Err(TryRecvError::Disconnected) => {
+                    return Err(anyhow!(tr!("the scan thread crashed")));
+                }
             }
         }
         // The pause between refreshes counts from one that added something.

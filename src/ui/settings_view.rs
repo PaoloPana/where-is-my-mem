@@ -7,8 +7,11 @@ use ratatui::layout::Rect;
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 
-use super::{dialog_text_origin, dialog_text_width, key_hint, render_question, truncate_left};
+use super::{
+    dialog_text_origin, dialog_text_width, key_hint, pad_right, render_question, truncate_left,
+};
 use crate::app::{SettingRow, SettingsDialog};
+use crate::i18n::tr;
 use crate::settings::DeleteMethod;
 
 /// Width of the setting names, so the values line up.
@@ -20,7 +23,13 @@ const FIRST_ROW_LINE: usize = 0;
 pub(super) fn render(frame: &mut Frame, dialog: &mut SettingsDialog, path: Option<&Path>) {
     let text_width = dialog_text_width(frame.area());
     let lines = dialog_lines(dialog, path, text_width);
-    let area = render_question(frame, "Settings", lines, &mut dialog.question, "Save");
+    let area = render_question(
+        frame,
+        tr!("Settings"),
+        lines,
+        &mut dialog.question,
+        tr!("Save"),
+    );
     // Record where each setting's row is, for clicks.
     let (x, y) = dialog_text_origin(area);
     dialog.option_rows = (0..SettingRow::ALL.len())
@@ -40,9 +49,9 @@ fn dialog_lines(
     for (index, row) in SettingRow::ALL.into_iter().enumerate() {
         let value = row.value(&dialog.draft);
         let line = Line::from(format!(
-            " {} {:<LABEL_WIDTH$} ◂ {value} ▸ ",
+            " {} {} ◂ {value} ▸ ",
             index + 1,
-            row.label()
+            pad_right(row.label(), LABEL_WIDTH)
         ));
         lines.push(if index == dialog.cursor {
             line.reversed()
@@ -62,18 +71,18 @@ fn dialog_lines(
     );
     lines.push(Line::default());
     let saved_to = match path {
-        Some(path) => format!("Saved to {}", path.display()),
-        None => "No configuration folder: settings last until you quit".to_owned(),
+        Some(path) => tr!("Saved to {}", path.display()),
+        None => tr!("No configuration folder: settings last until you quit").to_owned(),
     };
     lines.push(Line::from(truncate_left(&saved_to, text_width)).dim());
     lines.push(Line::default());
     lines.push(Line::from(vec![
         key_hint("↑↓"),
-        Span::raw(" setting  "),
+        Span::raw(tr!(" setting  ")),
         key_hint("←→/space"),
-        Span::raw(" change  "),
+        Span::raw(tr!(" change  ")),
         key_hint("esc"),
-        Span::raw(" cancel"),
+        Span::raw(tr!(" cancel")),
     ]));
     lines
 }

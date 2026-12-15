@@ -3,6 +3,7 @@
 use serde::Deserialize;
 
 use super::{inspect, real_time, run, unique_lines};
+use crate::i18n::tr;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Container {
@@ -38,6 +39,22 @@ pub struct Mount {
     pub destination: String,
 }
 
+/// A state Docker gives a container, in the language in use; an unknown
+/// one as Docker says it.
+pub fn state_label(state: &str) -> &str {
+    match state {
+        "running" => tr!("running"),
+        "paused" => tr!("paused"),
+        "restarting" => tr!("restarting"),
+        "exited" => tr!("exited"),
+        "created" => tr!("created"),
+        "dead" => tr!("dead"),
+        "removing" => tr!("removing"),
+        "unknown" => tr!("unknown"),
+        other => other,
+    }
+}
+
 impl Container {
     /// Running, paused or restarting: the container still holds its image
     /// and its volumes.
@@ -49,7 +66,7 @@ impl Container {
     /// Docker refuses to remove one that is running.
     pub fn removal_blocker(&self) -> Option<String> {
         self.is_active()
-            .then(|| format!("it is {}; stop it first", self.state))
+            .then(|| tr!("it is {}; stop it first", state_label(&self.state)))
     }
 
     /// Names of the volumes the container mounts.

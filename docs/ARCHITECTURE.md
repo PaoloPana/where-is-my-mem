@@ -35,7 +35,9 @@ src/
 │   ├── build_cache.rs   build cache records
 │   └── cleanup.rs       what a cleanup removes, and running it
 ├── settings.rs          the settings and their TOML file
-├── format.rs            human-readable sizes, counts and ages
+├── format.rs            human-readable sizes, counts and ages, in the language in use
+├── i18n/                tr! and tr_key!, the language in use, the system's language
+│   └── italian.rs       Italian catalog: English text → Italian text
 └── ui/
     ├── mod.rs           tab bar, disk tab layout, dialogs, shared helpers
     ├── treemap_view.rs  paints the treemap with half-block "pixels"
@@ -190,6 +192,19 @@ src/
   to a tab, and takes every key and click while open, before the tabs' own dialogs.
 - Saved settings take effect even when the file cannot be written; the footer says why
   they were not saved.
+
+## Translations
+
+- English is written in the code and is the key of every catalog, gettext-style:
+  `tr!("Delete")` returns the text in the language in use, and `tr!("Saved to {}", path)`
+  also fills `{}` placeholders (a translation can reorder them with `{0}`, `{1}`). Whole
+  sentences are translated, never assembled from translated words, so each language can
+  keep its own word order; plurals go through `plural(n, one, many)`.
+- The language is a global set at start from the settings (or `sys-locale` for *system*)
+  and again on Save, so text is translated when it is drawn and a change shows at once.
+  Tests keep it per thread, so one test can switch to Italian without affecting others.
+- A test reads the sources for every `tr!`, `tr_key!` and `plural` literal and fails when
+  one has no Italian entry, when an entry is unused or when placeholders differ.
 
 ## Mouse
 

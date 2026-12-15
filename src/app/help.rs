@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, Mous
 use super::Tab;
 use super::keys::FUNCTION_KEYS;
 use super::mouse::WHEEL_STEP;
+use crate::i18n::{tr, tr_key, translate};
 
 /// A group of keys, under a heading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,100 +16,121 @@ pub struct HelpSection {
     pub keys: Vec<(String, &'static str)>,
 }
 
-fn section(title: &'static str, keys: &[(&str, &'static str)]) -> HelpSection {
+fn section(title: &'static str, keys: &[(&'static str, &'static str)]) -> HelpSection {
     HelpSection {
         title,
         keys: keys
             .iter()
-            .map(|&(key, action)| (key.to_owned(), action))
+            .map(|&(key, action)| (translate(key).to_owned(), translate(action)))
             .collect(),
     }
 }
 
 const GLOBAL: &[(&str, &str)] = &[
-    ("Tab  1  2", "switch between the Disk and Docker tabs"),
-    ("↑ ↓  k j", "move the selection"),
-    ("PgUp PgDn", "move by one page"),
-    ("Home End  g G", "first / last entry"),
+    (
+        "Tab  1  2",
+        tr_key!("switch between the Disk and Docker tabs"),
+    ),
+    ("↑ ↓  k j", tr_key!("move the selection")),
+    ("PgUp PgDn", tr_key!("move by one page")),
+    ("Home End  g G", tr_key!("first / last entry")),
     (
         "Space  Insert",
-        "mark or unmark the selected entry, then move down",
+        tr_key!("mark or unmark the selected entry, then move down"),
     ),
-    ("Esc", "stop highlighting, then unmark; with neither, quit"),
-    ("s", "settings"),
-    ("? F1", "this help"),
-    ("q  Ctrl-C", "quit"),
+    (
+        "Esc",
+        tr_key!("stop highlighting, then unmark; with neither, quit"),
+    ),
+    ("s", tr_key!("settings")),
+    ("? F1", tr_key!("this help")),
+    ("q  Ctrl-C", tr_key!("quit")),
 ];
 
 const DISK: &[(&str, &str)] = &[
-    ("Enter → l", "open the selected folder"),
-    ("Backspace ← h", "go to the parent folder"),
-    ("a", "toggle disk usage / apparent size"),
+    ("Enter → l", tr_key!("open the selected folder")),
+    ("Backspace ← h", tr_key!("go to the parent folder")),
+    ("a", tr_key!("toggle disk usage / apparent size")),
     (
         "d  Delete",
-        "trash or delete the marked entries, or the selected",
+        tr_key!("trash or delete the marked entries, or the selected"),
     ),
-    ("r", "rescan the selected folder, or the current one"),
-    ("R", "rescan the current folder"),
-    ("e", "move the keys to the extensions table and back"),
-    ("x", "highlight the selected file's extension; again, stop"),
+    (
+        "r",
+        tr_key!("rescan the selected folder, or the current one"),
+    ),
+    ("R", tr_key!("rescan the current folder")),
+    (
+        "e",
+        tr_key!("move the keys to the extensions table and back"),
+    ),
+    (
+        "x",
+        tr_key!("highlight the selected file's extension; again, stop"),
+    ),
 ];
 
 const DOCKER: &[(&str, &str)] = &[
     (
         "← → h l",
-        "switch view: images, containers, volumes, build cache",
+        tr_key!("switch view: images, containers, volumes, build cache"),
     ),
     (
         "d  Delete",
-        "remove the marked entries, or the selected one",
+        tr_key!("remove the marked entries, or the selected one"),
     ),
-    ("p", "in build cache: prune the reclaimable records"),
-    ("c", "clean up unused images, containers and volumes"),
-    ("r", "read everything from Docker again"),
+    (
+        "p",
+        tr_key!("in build cache: prune the reclaimable records"),
+    ),
+    (
+        "c",
+        tr_key!("clean up unused images, containers and volumes"),
+    ),
+    ("r", tr_key!("read everything from Docker again")),
 ];
 
 const DIALOGS: &[(&str, &str)] = &[
-    ("Enter", "press the highlighted button"),
-    ("Tab", "highlight the other button"),
-    ("y", "confirm at once"),
-    ("n  Esc  q", "cancel"),
+    ("Enter", tr_key!("press the highlighted button")),
+    ("Tab", tr_key!("highlight the other button")),
+    ("y", tr_key!("confirm at once")),
+    ("n  Esc  q", tr_key!("cancel")),
     (
         "↑ ↓  Space",
-        "in the cleanup and settings dialogs: pick, change",
+        tr_key!("in the cleanup and settings dialogs: pick, change"),
     ),
 ];
 
 const MOUSE: &[(&str, &str)] = &[
     (
-        "click",
-        "select; on a tab, path folder or extension, go there",
+        tr_key!("click"),
+        tr_key!("select; on a tab, path folder or extension, go there"),
     ),
-    ("double click", "open a folder"),
-    ("Ctrl + click", "mark or unmark"),
-    ("right click", "go to the parent folder"),
-    ("wheel", "move the selection"),
+    (tr_key!("double click"), tr_key!("open a folder")),
+    (tr_key!("Ctrl + click"), tr_key!("mark or unmark")),
+    (tr_key!("right click"), tr_key!("go to the parent folder")),
+    (tr_key!("wheel"), tr_key!("move the selection")),
 ];
 
 /// The help's sections: the keys of every tab, those of the active tab
 /// first, and the Docker tab's only when it exists.
 pub fn sections(tab: Tab, has_docker: bool) -> Vec<HelpSection> {
-    let disk = section("Disk tab", DISK);
-    let docker = has_docker.then(|| section("Docker tab", DOCKER));
-    let mut sections = vec![section("Everywhere", GLOBAL)];
+    let disk = section(tr!("Disk tab"), DISK);
+    let docker = has_docker.then(|| section(tr!("Docker tab"), DOCKER));
+    let mut sections = vec![section(tr!("Everywhere"), GLOBAL)];
     match (tab, docker) {
         (Tab::Docker, Some(docker)) => sections.extend([docker, disk]),
         (_, docker) => sections.extend(std::iter::once(disk).chain(docker)),
     }
     sections.push(HelpSection {
-        title: "Function keys",
+        title: tr!("Function keys"),
         keys: FUNCTION_KEYS
             .iter()
-            .map(|f| (format!("F{}", f.number), f.label))
+            .map(|f| (format!("F{}", f.number), translate(f.label)))
             .collect(),
     });
-    sections.push(section("Dialogs", DIALOGS));
-    sections.push(section("Mouse", MOUSE));
+    sections.push(section(tr!("Dialogs"), DIALOGS));
+    sections.push(section(tr!("Mouse"), MOUSE));
     sections
 }
 

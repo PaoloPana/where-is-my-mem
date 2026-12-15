@@ -21,6 +21,7 @@ use super::list::ListCursor;
 use crate::docker::{
     self, CacheRecord, CacheStatus, CleanupPlan, Container, Image, Selection, Snapshot, Volume,
 };
+use crate::i18n::tr;
 
 /// The lists of the Docker tab.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -42,10 +43,10 @@ impl DockerView {
 
     pub fn label(self) -> &'static str {
         match self {
-            DockerView::Images => "Images",
-            DockerView::Containers => "Containers",
-            DockerView::Volumes => "Volumes",
-            DockerView::BuildCache => "Build cache",
+            DockerView::Images => tr!("Images"),
+            DockerView::Containers => tr!("Containers"),
+            DockerView::Volumes => tr!("Volumes"),
+            DockerView::BuildCache => tr!("Build cache"),
         }
     }
 
@@ -175,25 +176,38 @@ impl Removable {
             Removable::Image(image) => image.label().to_owned(),
             Removable::Container(container) => container.name.clone(),
             Removable::Volume(volume) => volume.label().to_owned(),
-            Removable::BuildCache { .. } => "the build cache".to_owned(),
+            Removable::BuildCache { .. } => tr!("the build cache").to_owned(),
         }
     }
 
-    /// "remove"; "delete" for volumes, whose data goes for good; "prune"
-    /// for the build cache.
-    pub fn verb(&self) -> &'static str {
+    /// "Cannot remove {label}: {reason}", with "delete" for volumes, whose
+    /// data goes for good, and "prune" for the build cache.
+    fn cannot(&self, reason: &dyn std::fmt::Display) -> String {
+        let label = self.label();
         match self {
-            Removable::Volume(_) => "delete",
-            Removable::BuildCache { .. } => "prune",
-            _ => "remove",
+            Removable::Volume(_) => tr!("Cannot delete {}: {}", label, reason),
+            Removable::BuildCache { .. } => tr!("Cannot prune {}: {}", label, reason),
+            _ => tr!("Cannot remove {}: {}", label, reason),
         }
     }
 
-    fn done(&self) -> &'static str {
+    /// "Could not remove {label}: {reason}", after a failed attempt.
+    fn failed(&self, reason: &str) -> String {
+        let label = self.label();
         match self {
-            Removable::Volume(_) => "Deleted",
-            Removable::BuildCache { .. } => "Pruned",
-            _ => "Removed",
+            Removable::Volume(_) => tr!("Could not delete {}: {}", label, reason),
+            Removable::BuildCache { .. } => tr!("Could not prune {}: {}", label, reason),
+            _ => tr!("Could not remove {}: {}", label, reason),
+        }
+    }
+
+    /// "Removed {label}", after it went.
+    fn done(&self) -> String {
+        let label = self.label();
+        match self {
+            Removable::Volume(_) => tr!("Deleted {}", label),
+            Removable::BuildCache { .. } => tr!("Pruned {}", label),
+            _ => tr!("Removed {}", label),
         }
     }
 
@@ -216,7 +230,7 @@ impl Removable {
             }
             Removable::Volume(volume) => docker::remove_volume(&volume.name).map(|()| None),
             Removable::BuildCache { .. } => docker::prune_build_cache()
-                .map(|total| total.map(|total| format!("{total} reclaimed"))),
+                .map(|total| total.map(|total| tr!("{} reclaimed", total))),
         }
     }
 
@@ -254,7 +268,7 @@ impl DockerTab {
                     rx,
                 });
             }
-            Err(e) => self.error = Some(format!("cannot start the docker reader: {e}")),
+            Err(e) => self.error = Some(tr!("cannot start the docker reader: {}", e)),
         }
     }
 
@@ -272,7 +286,9 @@ impl DockerTab {
         let result = match job.rx.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the docker reader stopped unexpectedly".into()),
+            Err(TryRecvError::Disconnected) => {
+                Err(tr!("the docker reader stopped unexpectedly").into())
+            }
         };
         self.loading = None;
         match result {
@@ -397,7 +413,7 @@ impl DockerTab {
             KeyCode::Char('r') => self.refresh(),
             KeyCode::Char('d') | KeyCode::Delete if view == DockerView::BuildCache => {
                 self.status = Some(Status::Error(
-                    "Build cache records are not removed one by one: p prunes the reclaimable ones"
+                    tr!("Build cache records are not removed one by one: p prunes the reclaimable ones")
                         .into(),
                 ));
             }
@@ -432,16 +448,16 @@ impl DockerTab {
         let plan = self.cleanup_plan(dialog.selection);
         if plan.is_empty() {
             dialog.notice = Some(if dialog.selection == Selection::default() {
-                "Tick at least one option first."
+                tr!("Tick at least one option first.")
             } else {
-                "Nothing to remove with what is ticked."
+                tr!("Nothing to remove with what is ticked.")
             });
             self.overlay = Some(DockerOverlay::Cleanup(dialog));
             return;
         }
-        match CleanupJob::start(plan, "Clean up Docker", "Cleaning up") {
+        match CleanupJob::start(plan, tr!("Clean up Docker"), tr!("Cleaning up")) {
             Ok(job) => self.overlay = Some(DockerOverlay::CleaningUp(job)),
-            Err(e) => self.status = Some(Status::Error(format!("Cannot start the cleanup: {e}"))),
+            Err(e) => self.status = Some(Status::Error(tr!("Cannot start the cleanup: {}", e))),
         }
     }
 
@@ -489,7 +505,7 @@ impl DockerTab {
                     Status::Error(summary)
                 });
             }
-            Err(e) => self.status = Some(Status::Error(format!("Cleanup interrupted: {e}"))),
+            Err(e) => self.status = Some(Status::Error(tr!("Cleanup interrupted: {}", e))),
         }
         self.refresh();
     }
@@ -505,7 +521,7 @@ impl DockerTab {
             }
             None => {
                 self.status = Some(Status::Error(
-                    "Nothing to prune: no build cache record is reclaimable".into(),
+                    tr!("Nothing to prune: no build cache record is reclaimable").into(),
                 ));
             }
         }
@@ -607,11 +623,7 @@ impl DockerTab {
         };
         match target.removal_blocker() {
             Some(reason) => {
-                self.status = Some(Status::Error(format!(
-                    "Cannot {} {}: {reason}",
-                    target.verb(),
-                    target.label()
-                )));
+                self.status = Some(Status::Error(target.cannot(&reason)));
             }
             None => {
                 self.overlay = Some(DockerOverlay::ConfirmRemove {
@@ -647,17 +659,21 @@ impl DockerTab {
             }
         }
         if plan.is_empty() {
-            let verb = if view == DockerView::Volumes {
-                "deleted"
-            } else {
-                "removed"
-            };
-            let noun = view.label().to_lowercase();
             let first = skipped.first().map_or("", String::as_str);
-            self.status = Some(Status::Error(format!(
-                "None of the {} marked {noun} can be {verb}: {first}",
-                skipped.len()
-            )));
+            let n = skipped.len();
+            self.status = Some(Status::Error(match view {
+                DockerView::Volumes => {
+                    tr!("None of the {} marked volumes can be deleted: {}", n, first)
+                }
+                DockerView::Containers => {
+                    tr!(
+                        "None of the {} marked containers can be removed: {}",
+                        n,
+                        first
+                    )
+                }
+                _ => tr!("None of the {} marked images can be removed: {}", n, first),
+            }));
             return;
         }
         self.overlay = Some(DockerOverlay::ConfirmMarked {
@@ -673,13 +689,13 @@ impl DockerTab {
     /// Removes the marked entries in the background, like a cleanup.
     fn start_marked(&mut self, batch: MarkedBatch) {
         let (title, action) = match batch.view {
-            DockerView::Volumes => ("Delete volumes", "Deleting"),
-            DockerView::Containers => ("Remove containers", "Removing"),
-            _ => ("Remove images", "Removing"),
+            DockerView::Volumes => (tr!("Delete volumes"), tr!("Deleting")),
+            DockerView::Containers => (tr!("Remove containers"), tr!("Removing")),
+            _ => (tr!("Remove images"), tr!("Removing")),
         };
         match CleanupJob::start(batch.plan, title, action) {
             Ok(job) => self.overlay = Some(DockerOverlay::CleaningUp(job)),
-            Err(e) => self.status = Some(Status::Error(format!("Cannot start the removal: {e}"))),
+            Err(e) => self.status = Some(Status::Error(tr!("Cannot start the removal: {}", e))),
         }
     }
 
@@ -699,10 +715,7 @@ impl DockerTab {
                     rx,
                 }));
             }
-            Err(e) => {
-                let verb = target.verb();
-                self.status = Some(Status::Error(format!("Cannot {verb} it: {e}")));
-            }
+            Err(e) => self.status = Some(Status::Error(target.cannot(&e))),
         }
     }
 
@@ -734,26 +747,27 @@ impl DockerTab {
             Some(DockerOverlay::Removing(job)) => match job.rx.try_recv() {
                 Ok(result) => result,
                 Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => Err("the operation stopped unexpectedly".into()),
+                Err(TryRecvError::Disconnected) => {
+                    Err(tr!("the operation stopped unexpectedly").into())
+                }
             },
             _ => return,
         };
         let Some(DockerOverlay::Removing(job)) = self.overlay.take() else {
             return;
         };
-        let label = job.target.label();
         match result {
             Ok(detail) => {
                 self.forget(&job.target);
                 let done = job.target.done();
                 self.status = Some(Status::Info(match detail {
-                    Some(detail) => format!("{done} {label}: {detail}"),
-                    None => format!("{done} {label}"),
+                    Some(detail) => format!("{done}: {detail}"),
+                    None => done,
                 }));
             }
             Err(e) => {
-                let (verb, reason) = (job.target.verb(), e.lines().next().unwrap_or_default());
-                self.status = Some(Status::Error(format!("Could not {verb} {label}: {reason}")));
+                let reason = e.lines().next().unwrap_or_default();
+                self.status = Some(Status::Error(job.target.failed(reason)));
             }
         }
         // Totals and the other lists change: an image or a volume may now be
@@ -856,7 +870,7 @@ mod tests {
                 size: 11_000_063
             }
         ));
-        assert_eq!(target.verb(), "prune");
+        assert_eq!(target.done(), "Pruned the build cache");
         let target = target.clone();
 
         tab.forget(&target);
